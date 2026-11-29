@@ -4,7 +4,7 @@
 // this is a lean build of just the training path for quick CLI iteration.
 #[cfg(not(target_family = "wasm"))]
 fn main() -> anyhow::Result<()> {
-    use brush_cli::{Cli, build_process, init_cli_logging, run_headless};
+    use brush_cli::{Cli, init_cli_logging, run_command};
     use clap::Parser;
 
     let args = Cli::parse().validate()?;
@@ -23,10 +23,7 @@ fn main() -> anyhow::Result<()> {
         .build()
         .expect("Failed to initialize tokio runtime");
 
-    // `validate` guarantees a source is present when the viewer is off.
-    let process = build_process(&args).expect("source must be present");
-
-    runtime.block_on(run_headless(process, args.train_stream))
+    runtime.block_on(run_command(args))
 }
 
 #[cfg(target_family = "wasm")]

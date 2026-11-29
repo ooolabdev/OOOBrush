@@ -271,6 +271,7 @@ async fn read_transforms_file(
 pub async fn read_dataset(
     vfs: Arc<BrushVfs>,
     load_args: &LoadDatasetConfig,
+    load_initial_cloud: bool,
 ) -> Option<Result<DatasetLoadResult, FormatError>> {
     log::info!("Loading nerfstudio dataset");
 
@@ -286,7 +287,16 @@ pub async fn read_dataset(
             .or_else(|| vfs.files_ending_in("transforms_train.json").next())?
     };
     let transforms_path = transforms_path.to_path_buf();
-    Some(read_dataset_inner(vfs, load_args, json_files, transforms_path).await)
+    Some(
+        read_dataset_inner(
+            vfs,
+            load_args,
+            json_files,
+            transforms_path,
+            load_initial_cloud,
+        )
+        .await,
+    )
 }
 
 async fn read_dataset_inner(
@@ -294,6 +304,7 @@ async fn read_dataset_inner(
     load_args: &LoadDatasetConfig,
     json_files: Vec<std::path::PathBuf>,
     transforms_path: std::path::PathBuf,
+    load_initial_cloud: bool,
 ) -> Result<DatasetLoadResult, FormatError> {
     let mut warnings = Vec::new();
 
@@ -368,7 +379,7 @@ async fn read_dataset_inner(
 
     let mut init_splat = None;
 
-    if let Some(init_path) = train_scene.ply_file_path {
+    if load_initial_cloud && let Some(init_path) = train_scene.ply_file_path {
         let init_path = transforms_path
             .parent()
             .expect("Transforms path must be a filename")
@@ -448,7 +459,7 @@ mod tests {
             units_per_meter: 1.0,
             max_scene_batch_cache_size: 0,
         };
-        let result = read_dataset(vfs, &config)
+        let result = read_dataset(vfs, &config, true)
             .await
             .expect("transforms.json should be detected")
             .expect("dataset should load");

@@ -49,10 +49,9 @@ fn main() -> Result<(), anyhow::Error> {
         .build()
         .expect("Failed to initialize tokio runtime")
         .block_on(async move {
-            let init_process = brush_cli::build_process(&args);
-
             if args.with_viewer {
                 use crate::ui::app::App;
+                let init_process = brush_cli::build_process(&args);
 
                 brush_process::burn_init_setup().await;
 
@@ -88,8 +87,7 @@ fn main() -> Result<(), anyhow::Error> {
                     Box::new(move |cc| Ok(Box::new(App::new(cc, init_process)))),
                 )?;
             } else {
-                let process = init_process.expect("Must provide a source");
-                brush_cli::run_headless(process, args.train_stream).await?;
+                brush_cli::run_command(args).await?;
             }
 
             anyhow::Result::<(), anyhow::Error>::Ok(())

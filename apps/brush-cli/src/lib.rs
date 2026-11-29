@@ -26,9 +26,13 @@ use tracing::trace_span;
     author,
     version,
     arg_required_else_help = false,
+    args_conflicts_with_subcommands = true,
     about = "Brush - universal splats"
 )]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Source to load from (path or URL).
     #[arg(value_name = "PATH_OR_URL")]
     pub source: Option<DataSource>,
@@ -45,8 +49,18 @@ pub struct Cli {
     pub train_stream: TrainStreamConfig,
 }
 
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// Render camera-space Z and opacity arrays for a trained Gaussian PLY.
+    ExportDepth(brush_process::depth_export::DepthExport),
+}
+
 impl Cli {
-    pub fn validate(self) -> Result<Self, Error> {
+    pub fn validate(mut self) -> Result<Self, Error> {
+        if self.command.is_some() {
+            self.with_viewer = false;
+            return Ok(self);
+        }
         if !self.with_viewer && self.source.is_none() {
             return Err(Error::raw(
                 ErrorKind::MissingRequiredArgument,
@@ -55,6 +69,16 @@ impl Cli {
         }
         Ok(self)
     }
+}
+
+/// Shared native entry point for headless commands in both binaries.
+pub async fn run_command(args: Cli) -> anyhow::Result<()> {
+    if let Some(Command::ExportDepth(options)) = args.command {
+        init_cli_logging()?;
+        return options.run().await;
+    }
+    let process = build_process(&args).expect("validated training source");
+    run_headless(process, args.train_stream).await
 }
 
 /// Build the training process described by `args`, or `None` if no source was
@@ -94,19 +118,61 @@ pub async fn run_headless(
     process: RunningProcess,
     train_stream_config: TrainStreamConfig,
 ) -> Result<(), anyhow::Error> {
-    init_cli_logging()?;
-    log::info!("Brush {} (headless)", env!("CARGO_PKG_VERSION"));
-    brush_process::burn_init_setup().await;
-    run_cli_ui(process, train_stream_config).await
+    drive_cli(process, train_stream_config, true).await
 }
 
 /// Run the CLI: pin the trainer stream to a dedicated [`Actor`] thread,
 /// drive the indicatif UI on the main task.
 pub async fn run_cli_ui(
-    mut process: RunningProcess,
+    process: RunningProcess,
     train_stream_config: TrainStreamConfig,
 ) -> Result<(), anyhow::Error> {
+    drive_cli(process, train_stream_config, false).await
+}
+
+struct FailureReport(brush_process::diagnostics::TrainingDiagnostics);
+
+impl FailureReport {
+    fn print(&self) {
+        use std::io::Write;
+        // stderr can already be closed during unwind.
+        let _ = writeln!(std::io::stderr().lock(), "Training failed: {}", self.0);
+    }
+}
+
+impl Drop for FailureReport {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.print();
+        }
+    }
+}
+
+async fn drive_cli(
+    process: RunningProcess,
+    config: TrainStreamConfig,
+    initialize_gpu: bool,
+) -> anyhow::Result<()> {
+    let report = FailureReport(process.diagnostics.clone());
     let sp = init_cli_logging()?;
+    if initialize_gpu {
+        report.0.stage("gpu-initialization", None);
+        log::info!("Brush {} (headless)", env!("CARGO_PKG_VERSION"));
+        brush_process::burn_init_setup().await;
+        report.0.stage("loading", None);
+    }
+    let result = consume_messages(process, config, sp).await;
+    if result.is_err() {
+        report.print();
+    }
+    result
+}
+
+async fn consume_messages(
+    mut process: RunningProcess,
+    train_stream_config: TrainStreamConfig,
+    sp: MultiProgress,
+) -> anyhow::Result<()> {
     log::info!("Compute backend: {:?}", process.device);
     // Pump the trainer stream from a dedicated Actor thread; the
     // indicatif UI loop below consumes its output on the main task.
@@ -202,6 +268,7 @@ pub async fn run_cli_ui(
     let mut stream_error = None;
     let mut progress_log = ProgressLog::default();
     let mut total_iters = 0;
+    let mut current_splats = None;
 
     while let Some(msg) = messages.recv().await {
         let _span = trace_span!("CLI UI").entered();
@@ -230,7 +297,7 @@ pub async fn run_cli_ui(
                 }
                 main_spinner.set_message(format!("Loading {name}..."));
             }
-            ProcessMessage::SplatsUpdated { .. } => {}
+            ProcessMessage::SplatsUpdated { num_splats, .. } => current_splats = Some(num_splats),
             ProcessMessage::TrainMessage(train) => match train {
                 TrainMessage::TrainConfig { config } => {
                     log_train_config(&config);
@@ -263,9 +330,10 @@ pub async fn run_cli_ui(
                 } => {
                     if progress_log.should_emit(Instant::now(), iter, total_iters, lod_progress) {
                         log::info!(
-                            "Training progress: iteration={iter} total={total_iters} elapsed_secs={:.3} lod={}",
+                            "Training progress: iteration={iter} total={total_iters} elapsed_secs={:.3} lod={} splats={}",
                             total_elapsed.as_secs_f64(),
                             lod_progress.map_or(0, |(lod, _)| lod),
+                            current_splats.map_or_else(|| "unknown".into(), |n| n.to_string()),
                         );
                     }
                     if let Some((lod, total_lods)) = lod_progress {
@@ -453,6 +521,7 @@ mod tests {
             "growth_stop_iter=11",
             "seed=7",
             "every=9",
+            "lod=0 splats=417",
             "directory=./{dataset}_exports/",
             "Done training!",
         ] {
@@ -511,7 +580,17 @@ mod tests {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(!stdout.contains("Done training!"), "{scenario}: {stdout}");
             assert!(!stdout.contains("Training took"), "{scenario}: {stdout}");
+            assert_eq!(stderr.matches("Training failed:").count(), 1, "{stderr}");
+            if scenario == "closed" {
+                assert!(stderr.contains("confirmed_splats=unknown"), "{stderr}");
+            }
             if scenario.contains("panic") {
+                assert!(
+                    stderr.contains(
+                        "stage=refine iteration=9 confirmed_splats=417 target_splats=435"
+                    ),
+                    "{stderr}"
+                );
                 assert!(stderr.contains("original GPU panic probe"), "{stderr}");
                 assert!(stderr.contains("cli-trainer"), "{stderr}");
             } else if scenario.contains("error") {
@@ -523,6 +602,20 @@ mod tests {
                 assert!(stderr.contains("Only training is supported"), "{stderr}");
             }
         }
+    }
+
+    #[test]
+    fn allocation_failure_includes_last_count_with_logging_off() {
+        let output = probe("oom", "off");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("wgpu: Out of Memory"), "{stderr}");
+        assert!(
+            stderr.contains("stage=refine iteration=9 confirmed_splats=417 target_splats=435"),
+            "{stderr}"
+        );
+        assert_eq!(stderr.matches("Training failed:").count(), 1);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("target_splats"));
     }
 
     #[test]
@@ -586,6 +679,24 @@ mod tests {
                 config: Box::new(config),
             },
         ))];
+        if scenario == "success" {
+            items.push(Ok(ProcessMessage::SplatsUpdated {
+                up_axis: None,
+                frame: 0,
+                total_frames: 1,
+                num_splats: 417,
+                sh_degree: 0,
+                scene_scale: 1.,
+            }));
+            items.push(Ok(ProcessMessage::TrainMessage(TrainMessage::TrainStep {
+                iter: 5,
+                total_elapsed: Duration::from_secs(1),
+                lod_progress: None,
+            })));
+        }
+        if scenario == "oom" {
+            items.push(Err(anyhow::anyhow!("wgpu: Out of Memory")));
+        }
         if scenario == "ply" {
             items.push(Ok(ProcessMessage::StartLoading {
                 name: "test.ply".into(),
@@ -625,7 +736,13 @@ mod tests {
             } else {
                 Box::pin(tokio_stream::iter(items))
             };
+        let diagnostics = brush_process::diagnostics::TrainingDiagnostics::default();
+        if scenario == "oom" || scenario.contains("panic") {
+            diagnostics.stage("refine", Some(9));
+            diagnostics.counts(417, Some(435));
+        }
         let process = RunningProcess {
+            diagnostics,
             stream,
             splat_view: brush_process::slot::Slot::empty(),
             device: brush_process::default_device(),
@@ -634,6 +751,30 @@ mod tests {
             .enable_all()
             .build()?
             .block_on(run_cli_ui(process, TrainStreamConfig::default()))
+    }
+
+    #[test]
+    fn depth_export_is_headless_and_uses_its_own_options() {
+        let args = [
+            "brush",
+            "export-depth",
+            "--ply",
+            "cleaned.ply",
+            "--dataset",
+            "scene",
+            "--output",
+            "depth",
+        ];
+        let cli = Cli::try_parse_from(args).unwrap().validate().unwrap();
+        assert!(!cli.with_viewer);
+        let Some(Command::ExportDepth(export)) = cli.command else {
+            panic!("Expected depth export");
+        };
+        assert_eq!(export.max_resolution, 1920);
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--max-resolution", "0"])).is_err());
+        assert!(
+            Cli::try_parse_from(args.into_iter().chain(["--total-train-iters", "10"])).is_err()
+        );
     }
 
     #[test]

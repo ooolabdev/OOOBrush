@@ -7,7 +7,7 @@ pub mod scene_loader;
 
 mod formats;
 
-pub use formats::{DatasetLoadResult, load_dataset};
+pub use formats::{DatasetLoadResult, load_camera_dataset, load_dataset};
 
 use core::f32;
 use glam::{Mat3, Mat4, Vec3};

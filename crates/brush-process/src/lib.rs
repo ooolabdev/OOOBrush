@@ -1,5 +1,8 @@
 pub mod args_file;
 pub mod config;
+#[cfg(not(target_family = "wasm"))]
+pub mod depth_export;
+pub mod diagnostics;
 mod geometry_inputs;
 mod geometry_options;
 pub mod message;
@@ -100,6 +103,7 @@ pub trait ProcessStream: Stream<Item = Result<ProcessMessage, Error>> + SendNotW
 impl<T> ProcessStream for T where T: Stream<Item = Result<ProcessMessage, Error>> + SendNotWasm {}
 
 pub struct RunningProcess {
+    pub diagnostics: diagnostics::TrainingDiagnostics,
     pub stream: Pin<Box<dyn ProcessStream>>,
     pub splat_view: Slot<Splats>,
     pub device: ProcessDevice,
@@ -136,11 +140,22 @@ pub fn create_process_with_device<
 ) -> RunningProcess {
     let (splat_tx, splat_view) = crate::slot::channel();
     let process_device = device.clone();
+    let diagnostics = diagnostics::TrainingDiagnostics::default();
+    let progress = diagnostics.clone();
     let stream = try_fn_stream(|emitter| async move {
-        run_process(source, config_fn, &emitter, splat_tx, &process_device).await
+        run_process(
+            source,
+            config_fn,
+            &emitter,
+            splat_tx,
+            &process_device,
+            &progress,
+        )
+        .await
     });
 
     RunningProcess {
+        diagnostics,
         stream: Box::pin(stream),
         splat_view,
         device,
@@ -156,6 +171,7 @@ async fn run_process<
     emitter: &Emitter,
     splat_view: SlotSender<Splats>,
     device: &ProcessDevice,
+    diagnostics: &diagnostics::TrainingDiagnostics,
 ) -> Result<(), Error> {
     log::info!("Starting process with source {source:?}");
     emitter.emit(ProcessMessage::NewProcess).await;
@@ -276,7 +292,7 @@ async fn run_process<
             log::info!("config_fn returned None — aborting before training");
             return Ok(());
         };
-        train_stream(vfs, config, emitter, splat_view, device).await?;
+        train_stream(vfs, config, emitter, splat_view, device, diagnostics).await?;
     };
 
     Ok(())

@@ -61,32 +61,7 @@ pub async fn load_dataset(
     vfs: Arc<BrushVfs>,
     load_args: &LoadDatasetConfig,
 ) -> Result<DatasetLoadResult, DatasetError> {
-    let mut dataset = colmap::load_dataset(vfs.clone(), load_args).await;
-
-    if dataset.is_none() {
-        dataset = nerfstudio::read_dataset(vfs.clone(), load_args).await;
-    }
-
-    if dataset.is_none() {
-        dataset = realitycapture::read_dataset(vfs.clone(), load_args).await;
-    }
-
-    let Some(dataset) = dataset else {
-        return Err(DatasetError::FormatNotSupported);
-    };
-
-    let result = dataset?;
-
-    // A dataset that parsed but has no usable training views (e.g. every image
-    // was missing or filtered out) would otherwise "load" and then crash on the
-    // first training batch. Reject it here with a typed error instead.
-    if result.dataset.train.views.is_empty() {
-        return Err(FormatError::InvalidFormat(
-            "dataset contains no usable training views (all images missing or filtered out)"
-                .to_owned(),
-        )
-        .into());
-    }
+    let result = read_scene(vfs.clone(), load_args, true).await?;
 
     // If there's an initial ply file, override the init stream with that.
     let mut ply_paths: Vec<_> = vfs.files_with_extension("ply").collect();
@@ -114,6 +89,56 @@ pub async fn load_dataset(
         warnings: result.warnings,
     };
     scale_to_meters(result, load_args.units_per_meter)
+}
+
+/// Read registered views in the dataset coordinate system without loading an initial cloud.
+pub async fn load_camera_dataset(
+    vfs: Arc<BrushVfs>,
+    load_args: &LoadDatasetConfig,
+) -> Result<DatasetLoadResult, DatasetError> {
+    read_scene(vfs, load_args, false).await
+}
+
+async fn read_scene(
+    vfs: Arc<BrushVfs>,
+    load_args: &LoadDatasetConfig,
+    load_initial_cloud: bool,
+) -> Result<DatasetLoadResult, DatasetError> {
+    let mut dataset = colmap::load_dataset(vfs.clone(), load_args, load_initial_cloud).await;
+
+    if dataset.is_none() {
+        dataset = nerfstudio::read_dataset(vfs.clone(), load_args, load_initial_cloud).await;
+    }
+
+    if dataset.is_none() {
+        dataset = realitycapture::read_dataset(vfs.clone(), load_args).await;
+    }
+
+    let Some(dataset) = dataset else {
+        return Err(DatasetError::FormatNotSupported);
+    };
+
+    let result = dataset?;
+
+    // A dataset that parsed but has no usable training views (e.g. every image
+    // was missing or filtered out) would otherwise "load" and then crash on the
+    // first training batch. Reject it here with a typed error instead.
+    if result.dataset.train.views.is_empty()
+        && (load_initial_cloud
+            || result
+                .dataset
+                .eval
+                .as_ref()
+                .is_none_or(|s| s.views.is_empty()))
+    {
+        return Err(FormatError::InvalidFormat(
+            "dataset contains no usable training views (all images missing or filtered out)"
+                .to_owned(),
+        )
+        .into());
+    }
+
+    Ok(result)
 }
 
 /// Convert a dataset from its own units to metres by dividing every position

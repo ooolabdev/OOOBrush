@@ -91,6 +91,38 @@ The existing `RUST_LOG` filter is respected; no default INFO or TRACE filter is 
 
 OOOSplat captures stdout/stderr, but its default filter mainly enables `cubecl_wgpu`/`burn_wgpu`. To also capture these Brush diagnostics, supply `RUST_LOG=info`, or append `brush_cli=info,brush_process=info` to the existing filter while retaining its GPU directives. This fork does not change OOOSplat's filter. Empty adapter/driver information is reported as `unknown`; total VRAM is not queried. Diagnostic summaries omit absolute export directories, but original error messages and existing logs may contain paths. These diagnostics do not fix the underlying GPU crashes reported in OOOSplat #23/#40.
 
+Headless progress includes `splats`. On a training error or unwinding panic, stderr includes the stage, the iteration when available, and `confirmed_splats` (or `unknown` before initialization). Confirmed counts come from the model tensor shape on the host. GPU errors can surface later as queued work completes. During densification or LOD decimation, `target_splats` gives the size Brush is attempting to produce. With `RUST_LOG=info`, Brush also logs count changes before the next GPU operation. If the OS kills the process outright, use the last recorded count. OOOSplat's existing structured failure count uses the initialization and refine messages; the full diagnostic is available in its captured log.
+
+### Export depth for mesh reconstruction
+
+Use a trained Gaussian PLY and its registered camera dataset in the same coordinate system. A PLY saved after free-space pruning works too. Run either native binary:
+
+```powershell
+$env:RUST_LOG = 'info'
+.\brush-cli.exe export-depth --ply .\scene-cleaned.ply --dataset .\dataset --output .\depth-export
+```
+
+Choose a new or empty output directory. Brush renders registered train and evaluation views one at a time and writes `manifest.json` on success. `--max-resolution` caps the long edge in pixels (default 1920). Each view has separate float32 depth and alpha arrays in row-major order. Depth is the visibility-weighted camera Z in the original reconstruction units. Empty pixels have zero depth. Use alpha to exclude uncertain pixels before multi-view fusion.
+
+```python
+import json
+from pathlib import Path
+import numpy as np
+
+root = Path("depth-export")
+manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+frame = manifest["frames"][0]
+depth = np.load(root / frame["depth"])
+alpha = np.load(root / frame["alpha"])
+y, x = np.nonzero((depth > 0) & (alpha >= 0.5))  # example opacity threshold
+z = depth[y, x]
+p = manifest["pixel_center_offset"]
+camera_xyz = np.stack(((x + p - frame["cx"]) * z / frame["fx"],
+                       (y + p - frame["cy"]) * z / frame["fy"], z))
+```
+
+`world_to_camera` is a row-major 4×4 matrix acting on column vectors. Camera axes point right, down and forward. Distorted source cameras render into virtual pinhole views, so use the exported intrinsics when fusing depth. For a library that uses integer pixel centers, subtract the manifest's pixel center offset from the exported principal point. Monocular reconstructions need a known scale to express depth in metres.
+
 ### Builds and releases (OOOBrush fork)
 
 The [CLI diagnostics, builds and releases workflow](https://github.com/ooolabdev/OOOBrush/actions/workflows/cli-diagnostics.yml) checks pull requests and pushes to `main` without publishing. It tests diagnostics without a GPU and builds Windows x64, Linux x64 and macOS ARM64 artifacts containing both `brush-cli` and `brush` (with `.exe` on Windows), README, LICENSE, `BUILDINFO.json` (source commit and actual binary versions), and internal SHA-256 checksums. Actions artifacts remain available for 14 days. Extract the Windows ZIP or Unix tar.gz inside the platform artifact. Builds are unsigned, macOS is not notarized, and hosted-runner tests do not exercise GPU training.

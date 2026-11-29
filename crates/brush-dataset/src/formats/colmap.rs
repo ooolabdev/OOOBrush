@@ -102,6 +102,7 @@ async fn count_registered_images(
 pub(crate) async fn load_dataset(
     vfs: Arc<BrushVfs>,
     load_args: &LoadDatasetConfig,
+    load_initial_cloud: bool,
 ) -> Option<Result<DatasetLoadResult, FormatError>> {
     log::info!("Loading colmap dataset");
 
@@ -116,7 +117,7 @@ pub(crate) async fn load_dataset(
         "images.txt"
     });
 
-    Some(load_dataset_inner(vfs, load_args, cam_path, img_path).await)
+    Some(load_dataset_inner(vfs, load_args, cam_path, img_path, load_initial_cloud).await)
 }
 
 async fn load_dataset_inner(
@@ -124,6 +125,7 @@ async fn load_dataset_inner(
     load_args: &LoadDatasetConfig,
     cam_path: PathBuf,
     img_path: PathBuf,
+    load_initial_cloud: bool,
 ) -> Result<DatasetLoadResult, FormatError> {
     let is_binary = cam_path.ends_with("cameras.bin");
 
@@ -229,6 +231,9 @@ async fn load_dataset_inner(
     let load_args = load_args.clone();
 
     let init = actor.run(move || async move {
+        if !load_initial_cloud {
+            return None;
+        }
         let points_path = vfs_init
             .files_ending_in("points3d.txt")
             .chain(vfs_init.files_ending_in("points3d.bin"))

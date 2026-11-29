@@ -491,6 +491,16 @@ impl SplatTrainer {
     }
 
     pub async fn refine(&mut self, iter: u32, splats: Splats) -> (Splats, RefineStats) {
+        self.refine_with_counts(iter, splats, |_, _| {}).await
+    }
+
+    /// Report each completed topology change and the size of an upcoming split.
+    pub async fn refine_with_counts(
+        &mut self,
+        iter: u32,
+        splats: Splats,
+        mut report: impl FnMut(u32, Option<u32>),
+    ) -> (Splats, RefineStats) {
         let progress = iter as f32 / self.config.total_train_iters.max(1) as f32;
         // Refine manipulates the canonical (un-floored) params, so bake the
         // current 3D-filter floor into them first — split/clone/prune then see
@@ -558,6 +568,9 @@ impl SplatTrainer {
 
         let (mut splats, refiner, pruned_count) =
             prune_points(splats, &mut optim, refiner, prune_mask).await;
+        if pruned_count > 0 {
+            report(splats.num_splats(), None);
+        }
         let mut split_inds = HashSet::new();
 
         // Always replace dead gaussians, so that the pruned budget is reused.
@@ -651,7 +664,14 @@ impl SplatTrainer {
         // Per-splat max on-screen extent, used by `refine_splats` to cap the
         // split shrink so oversized splats' children land at `split_at_screen_size`.
         let screen_sizes = refiner.max_screen_size.clone();
+        if refine_count > 0 {
+            let current = splats.num_splats();
+            report(current, Some(current + refine_count as u32));
+        }
         splats = self.refine_splats(&device, optim, splats, split_inds, screen_sizes, iter);
+        if refine_count > 0 {
+            report(splats.num_splats(), None);
+        }
 
         // Update current bounds based on the splats.
         self.bounds = get_splat_bounds(splats.clone(), BOUND_PERCENTILE).await;

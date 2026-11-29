@@ -34,6 +34,7 @@ pub(crate) async fn train_stream(
     emitter: &Emitter,
     slot: SlotSender<Splats>,
     device: &crate::ProcessDevice,
+    diagnostics: &crate::diagnostics::TrainingDiagnostics,
 ) -> anyhow::Result<()> {
     log::info!("Start of training stream");
 
@@ -102,6 +103,7 @@ pub(crate) async fn train_stream(
         }))
         .await;
 
+    diagnostics.stage("initialization", None);
     log::info!("Loading initial splats if any.");
     let init_started = Instant::now();
     let estimated_up = dataset.estimate_up();
@@ -159,6 +161,7 @@ pub(crate) async fn train_stream(
         (None, splats)
     };
 
+    diagnostics.counts(init_splats.num_splats(), None);
     let init_splats = init_splats.with_sh_degree(train_stream_config.model_config.sh_degree);
     log::info!(
         "Initial splats initialized in {:.3}s: {} splats",
@@ -166,6 +169,7 @@ pub(crate) async fn train_stream(
         init_splats.num_splats()
     );
 
+    diagnostics.stage("preparation", None);
     let prepare_started = Instant::now();
     log::info!("Trainer preparation started");
 
@@ -264,6 +268,7 @@ pub(crate) async fn train_stream(
         };
 
         if target_lod > current_lod {
+            diagnostics.stage("lod-export", Some(iter));
             #[cfg(not(target_family = "wasm"))]
             {
                 let (name, exp_iter, exp_total) = if current_lod == 0 {
@@ -300,9 +305,12 @@ pub(crate) async fn train_stream(
             let before = splats.num_splats();
             let target_count = (before as f32 * lod_keep_pct as f32 / 100.0).max(1.0) as u32;
 
+            diagnostics.stage("lod-decimation", Some(iter + 1));
+            diagnostics.counts(before, Some(target_count));
             log::info!("LOD {current_lod}/{lod_levels}: Computing sensitivity scores...");
             let scores = compute_pup_scores(splats.clone(), &dataset.train, device).await;
             splats = decimate_to_count(splats, &scores, target_count).await;
+            diagnostics.counts(splats.num_splats(), None);
             slot.set(0, splats.clone());
 
             let after = splats.num_splats();
@@ -339,6 +347,7 @@ pub(crate) async fn train_stream(
             );
         }
 
+        diagnostics.stage("training", Some(iter + 1));
         let step_time = Instant::now();
         let first_step = iter == process_config.start_iter;
         if first_step {
@@ -384,7 +393,13 @@ pub(crate) async fn train_stream(
             && phase_iter.is_multiple_of(train_stream_config.train_config.refine_every)
             && phase_progress <= 0.95
         {
-            let (new_splats, refine_stats) = trainer.refine(iter, splats).await;
+            diagnostics.stage("refine", Some(iter + 1));
+            diagnostics.counts(splats.num_splats(), None);
+            let (new_splats, refine_stats) = trainer
+                .refine_with_counts(iter, splats, |confirmed, target| {
+                    diagnostics.counts(confirmed, target);
+                })
+                .await;
             splats = new_splats;
             refine_stats
         } else {
@@ -418,6 +433,7 @@ pub(crate) async fn train_stream(
                 .eval_save_to_disk
                 .then(|| export_path.clone());
 
+            diagnostics.stage("evaluation", Some(iter));
             let eval = run_eval(
                 device,
                 emitter,
@@ -445,6 +461,7 @@ pub(crate) async fn train_stream(
                 is_last_step
             };
             if should_export {
+                diagnostics.stage("export", Some(iter));
                 let (name, exp_iter, exp_total) = if current_lod == 0 {
                     (process_config.export_name.clone(), iter, training_steps)
                 } else {
@@ -473,6 +490,7 @@ pub(crate) async fn train_stream(
 
         // --- Rerun logging ---
         {
+            diagnostics.stage("training-stats", Some(iter));
             let rerun_config = &train_stream_config.rerun_config;
             visualize
                 .log_splat_stats(iter, refine.total_splats)
