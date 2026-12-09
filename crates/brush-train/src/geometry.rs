@@ -3,7 +3,7 @@ use brush_render::{
     camera::Camera,
     gaussian_splats::{RasterPass, Splats},
 };
-use burn::tensor::{Bool, Tensor, s};
+use burn::tensor::{Bool, Int, Tensor, s};
 use glam::UVec2;
 
 /// Weights for the MoGe-2 geometry objective after warm-up.
@@ -113,10 +113,11 @@ impl GeometryStep {
         img_size: UVec2,
         orientation_image: Option<Tensor<3>>,
         targets: GeometryMaps,
+        foreground: Option<&(Tensor<2, Int>, usize)>,
     ) -> Tensor<1> {
         if self.weights.depth_distortion > 0.0 {
             loss = loss
-                + depth_distortion(splats.clone(), camera, img_size).await
+                + depth_distortion(splats.clone(), camera, img_size, foreground).await
                     * self.weights.depth_distortion;
         }
 
@@ -228,6 +229,7 @@ pub(crate) async fn depth_distortion(
     mut splats: brush_render::gaussian_splats::Splats,
     camera: &Camera,
     size: UVec2,
+    foreground: Option<&(Tensor<2, Int>, usize)>,
 ) -> Tensor<1> {
     let means = splats.means();
     let device = means.device();
@@ -252,9 +254,24 @@ pub(crate) async fn depth_distortion(
     let first = img.clone().slice(s![.., .., 0..1]) - img.clone().slice(s![.., .., 1..2]);
     let second = img.clone().slice(s![.., .., 2..3]);
     let opacity = img.slice(s![.., .., 3..4]);
-    ((opacity * second - first.square()) * 256.)
-        .clamp_min(0.)
-        .mean()
+    let distortion = ((opacity * second - first.square()) * 256.).clamp_min(0.);
+    distortion_mean(distortion, foreground)
+}
+
+/// Render-only depth dispersion must also exclude unknown foreground pixels,
+/// even if no geometric sidecars were enabled for the view.
+fn distortion_mean(
+    distortion: Tensor<3>,
+    foreground: Option<&(Tensor<2, Int>, usize)>,
+) -> Tensor<1> {
+    if let Some((codes, count)) = foreground {
+        distortion
+            .mask_fill(codes.clone().equal_elem(0).unsqueeze_dim::<3>(2), 0.0)
+            .sum()
+            / *count as f32
+    } else {
+        distortion.mean()
+    }
 }
 
 /// Black background and binary DC colours give accumulated foreground opacity at three planes.
@@ -354,6 +371,45 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn strict_render_only_distortion_mean_and_gradient_exclude_ignored_pixels() {
+        use burn::tensor::TensorData;
+        let device =
+            burn::tensor::Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+        let fg = (
+            Tensor::from_data(TensorData::new(vec![0i32, 1, 3, 0, 3, 1], [2, 3]), &device),
+            4,
+        );
+        let mut reference = None;
+        for ignored in [0.1, 1000.] {
+            let values = Tensor::<1>::from_floats([ignored, 1., 2., ignored, 3., 4.], &device)
+                .reshape([2, 3, 1])
+                .require_grad();
+            let loss = distortion_mean(values.clone(), Some(&fg));
+            let scalar = loss
+                .clone()
+                .inner()
+                .into_scalar_async::<f32>()
+                .await
+                .unwrap();
+            let grad = values
+                .grad(&loss.backward())
+                .unwrap()
+                .into_data_async()
+                .await
+                .unwrap()
+                .try_into_vec::<f32>()
+                .unwrap();
+            assert_eq!(scalar, 2.5);
+            assert_eq!(grad, vec![0., 0.25, 0.25, 0., 0.25, 0.25]);
+            if let Some(previous) = reference {
+                assert_eq!(scalar, previous);
+            } else {
+                reference = Some(scalar);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn orientation_uses_depth_only_as_an_edge_mask() {
         use burn::tensor::TensorData;
         let device = brush_cube::test_helpers::test_device().await.into();
@@ -402,7 +458,7 @@ mod tests {
             .train()
         };
         let value = async |far, opacity| {
-            depth_distortion(scene(far, opacity), &camera, size)
+            depth_distortion(scene(far, opacity), &camera, size, None)
                 .await
                 .inner()
                 .into_scalar_async::<f32>()
@@ -411,7 +467,7 @@ mod tests {
         };
         assert!(value(1., 0.).await.abs() < 1e-5);
         let model = scene(2., 0.);
-        let loss = depth_distortion(model.clone(), &camera, size).await;
+        let loss = depth_distortion(model.clone(), &camera, size, None).await;
         assert!(
             loss.clone()
                 .inner()

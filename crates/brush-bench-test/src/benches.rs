@@ -133,6 +133,7 @@ fn generate_training_batch(resolution: (u32, u32), camera_pos: Vec3) -> SceneBat
     );
 
     SceneBatch {
+        foreground: None,
         geometry: Default::default(),
         img_packed,
         has_alpha: false,

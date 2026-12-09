@@ -65,6 +65,39 @@ These are experimental overrides, not new defaults. A false switch or zero weigh
 
 For fork development, see [upstream maintenance and geometry regression testing](docs/upstream-maintenance.md). The geometry implementation is kept in focused modules, with a reproducible local GPU smoke test for the CLI switches, sidecars, and final exports.
 
+### Strict foreground masks (OOOSplat dual-mask interface)
+
+For a prepared COLMAP dataset with its registered model in `sparse/0/`, pass
+`--foreground-masks` to enable independent binary validity PNGs. Match the
+complete registered image name, including the original extension and nested
+directories: `images/cam/view.jpg` maps to
+`foreground_masks/cam/view.jpg.png`. Each mask is an 8-bit single-channel PNG
+at the source image's resolution: `0` ignores the pixel, `255` keeps it. A view
+without a sidecar (or with an all-white mask) uses its ordinary training path.
+The producer must validate its promised sidecar set and file identities before
+starting or resuming training; Brush rejects unexpected/ambiguous/invalid masks
+and errors if an attached file cannot be read.
+
+```powershell
+brush-cli.exe .\dataset --foreground-masks --total-train-iters 100
+```
+
+Foreground validity does not replace the original background alpha. Real RGBA
+alpha still supervises transparency in valid pixels; RGB inputs remain RGB.
+The loader conservatively excludes resize footprints that touch ignored pixels.
+L1, alpha, geometry, LOD scoring and eval exclude ignored pixels, and SSIM uses
+only 11×11 windows whose in-image samples are all valid, with the original
+image-edge padding (training falls back to full L1 at other valid centers).
+If no SSIM window is valid during evaluation, SSIM is unavailable
+instead of being reported as a fabricated score. Do not combine legacy `masks/`
+or explicit `--alpha-mode masked` with a strict sidecar on the same view. LPIPS
+must remain disabled for strict foreground tasks. Ordinary datasets, legacy
+masks and background-only tasks do not need the new flag.
+
+For engine compatibility, check that `brush-cli --help` lists
+`--foreground-masks` before passing the flag. Earlier engines must not be used
+for tasks that require independent foreground validity.
+
 ## Viewer
 Brush also works well as a splat viewer, including on the web. It can load .ply & .compressed.ply files. You can stream in data from a URL (for a web app, simply append `?url=`).
 

@@ -1,5 +1,6 @@
+use anyhow::Context;
 use brush_dataset::scene::view_to_packed_data;
-use brush_loss::{ImageLossConfig, image_loss};
+use brush_loss::{ImageLossConfig, image_loss, image_loss_foreground};
 use brush_render::bwd::render_splats;
 use brush_render::gaussian_splats::Splats;
 use burn::{
@@ -79,18 +80,19 @@ pub async fn compute_pup_scores(
     splats: Splats,
     scene: &brush_dataset::scene::Scene,
     device: &Device,
-) -> Vec<f32> {
+) -> anyhow::Result<Vec<f32>> {
     let num_splats = splats.num_splats() as usize;
     let mut hessian_accum: Tensor<3> = Tensor::zeros([num_splats, 6, 6], device);
 
     for (vi, view) in scene.views.iter().enumerate() {
         log::info!("PUP scoring: view {}/{}", vi + 1, scene.views.len());
 
-        let image = view
-            .image
-            .load()
-            .await
-            .expect("Failed to load image for PUP scoring");
+        let (image, foreground) = view.image.load_for_training().await.with_context(|| {
+            format!(
+                "Failed to load image {} for PUP scoring",
+                view.image.path().display()
+            )
+        })?;
         let img_size = glam::uvec2(image.width(), image.height());
         let (gt_data, _has_alpha) = view_to_packed_data(image, view.image.alpha_mode());
 
@@ -107,7 +109,18 @@ pub async fn compute_pup_scores(
             alpha_weight: 0.0,
         };
         // Mean L1 over the RGB channels of the RGBA render.
-        let loss = image_loss(diff_out.img, gt_packed, l1_cfg);
+        let loss = if let Some(foreground) = foreground {
+            let codes = Tensor::from_data(foreground.codes, device);
+            image_loss_foreground(
+                diff_out.img,
+                gt_packed,
+                codes,
+                foreground.valid_count,
+                l1_cfg,
+            )
+        } else {
+            image_loss(diff_out.img, gt_packed, l1_cfg)
+        };
         let mut grads = loss.backward();
 
         let transforms_grad = splats
@@ -133,10 +146,10 @@ pub async fn compute_pup_scores(
         .try_into_vec()
         .expect("Failed to convert Hessian data");
 
-    hessian_data
+    Ok(hessian_data
         .as_chunks::<36>()
         .0
         .iter()
         .map(log_det_6x6)
-        .collect()
+        .collect())
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use brush_async::Actor;
 use burn::tensor::TensorData;
 use rand::{SeedableRng, seq::SliceRandom};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 
 use crate::{
     config::LoadDatasetConfig,
@@ -81,6 +81,13 @@ impl SceneLoader {
         const TASKS_PER_ACTOR: usize = 2;
 
         let views = scene.views.clone();
+        // Strict JPEGs need a complete native decode (rather than scaled
+        // IDCT). Bound concurrent strict decodes without throttling the
+        // ordinary fast path or changing its batch cache.
+        let foreground_limit = views
+            .iter()
+            .any(|v| v.image.has_foreground_mask())
+            .then(|| Arc::new(Semaphore::new(2)));
         let cache = Arc::new(Mutex::new(BatchCache::new(
             views.len(),
             config.max_scene_batch_cache_size,
@@ -94,10 +101,11 @@ impl SceneLoader {
                     let views = views.clone();
                     let cache = cache.clone();
                     let tx = tx.clone();
+                    let foreground_limit = foreground_limit.clone();
                     let task_seed = seed.wrapping_add(task_idx);
                     task_idx += 1;
                     actor
-                        .run(move || run_loader(views, cache, tx, task_seed))
+                        .run(move || run_loader(views, cache, tx, task_seed, foreground_limit))
                         .detach();
                 }
                 actor
@@ -123,6 +131,7 @@ async fn run_loader(
     cache: Arc<Mutex<BatchCache>>,
     tx: mpsc::Sender<std::io::Result<SceneBatch>>,
     seed: u64,
+    foreground_limit: Option<Arc<Semaphore>>,
 ) {
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let mut shuffled: Vec<usize> = Vec::new();
@@ -142,12 +151,35 @@ async fn run_loader(
             // rather than a copy of the whole image.
             batch.as_ref().clone()
         } else {
-            let raw = view
+            let permit = if let Some(limit) = &foreground_limit
+                && view.image.has_foreground_mask()
+            {
+                Some(
+                    limit
+                        .acquire()
+                        .await
+                        .expect("strict decode semaphore is never closed"),
+                )
+            } else {
+                None
+            };
+            let (raw, foreground) = match view.image.load_for_training().await {
+                Ok(data) => data,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::other(format!(
+                            "Failed to load training image {}: {error}",
+                            view.image.path().display()
+                        ))))
+                        .await;
+                    return;
+                }
+            };
+            let geometry = match view
                 .image
-                .load()
+                .load_geometry_with_foreground(raw.width(), raw.height(), foreground.as_ref())
                 .await
-                .expect("Scene loader failed to load an image");
-            let geometry = match view.image.load_geometry(raw.width(), raw.height()).await {
+            {
                 Ok(maps) => maps,
                 Err(e) => {
                     let _ = tx.send(Err(e)).await;
@@ -157,17 +189,23 @@ async fn run_loader(
             let (img_packed, has_alpha) = view_to_packed_data(raw, view.image.alpha_mode());
             let mut batch = SceneBatch {
                 img_packed,
+                foreground,
                 geometry,
                 has_alpha,
                 alpha_mode: view.image.alpha_mode(),
                 camera: view.camera,
             };
+            drop(permit);
 
             let mut cache = cache.lock().await;
             if cache.admits(index, &batch) {
                 // Share the pixels before caching: this hand-off and every
                 // later hit then costs a refcount instead of a full copy.
                 batch.img_packed = share_packed(batch.img_packed);
+                batch.foreground = batch.foreground.map(|mut foreground| {
+                    foreground.codes = share_packed(foreground.codes);
+                    foreground
+                });
                 batch.geometry.depth = batch.geometry.depth.map(share_packed);
                 batch.geometry.normals = batch.geometry.normals.map(share_packed);
                 batch.geometry.free_space = batch
@@ -191,4 +229,65 @@ async fn run_loader(
 /// into a staging buffer either way.
 fn share_packed(data: TensorData) -> TensorData {
     TensorData::from_bytes(data.bytes.shared(), data.shape, data.dtype)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::scene::{LoadImage, SceneView};
+    use brush_render::camera::Camera;
+    use brush_vfs::BrushVfs;
+    use image::{GrayImage, Luma, Rgb, RgbImage};
+
+    #[tokio::test]
+    async fn strict_validity_is_cached_counted_and_load_errors_reach_the_trainer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        RgbImage::from_pixel(16, 12, Rgb([90, 100, 120]))
+            .save(root.join("image.png"))
+            .unwrap();
+        let sidecar = root.join("valid.png");
+        GrayImage::from_fn(16, 12, |x, _| Luma([if x < 2 { 0 } else { 255 }]))
+            .save(&sidecar)
+            .unwrap();
+        let vfs = Arc::new(BrushVfs::from_path(root).await.unwrap());
+        let image = LoadImage::new(vfs, "image.png".into(), None, 16, None, false)
+            .with_foreground_mask("valid.png".into())
+            .await
+            .unwrap();
+        let views = Arc::new(vec![SceneView {
+            image,
+            camera: Camera::default(),
+        }]);
+        let cache = Arc::new(Mutex::new(BatchCache::new(1, 1 << 20)));
+        let (tx, mut rx) = mpsc::channel(1);
+        let loader = tokio::spawn(run_loader(
+            views.clone(),
+            cache.clone(),
+            tx,
+            7,
+            Some(Arc::new(Semaphore::new(2))),
+        ));
+        let first = rx.recv().await.unwrap().unwrap();
+        let second = rx.recv().await.unwrap().unwrap();
+        assert!(!first.has_alpha);
+        assert_eq!(first.img_size(), [12, 16]);
+        assert_eq!(first.packed_bytes(), 16 * 12 * 8);
+        let first = first.foreground.unwrap();
+        let second = second.foreground.unwrap();
+        assert_eq!(first.codes, second.codes);
+        assert_eq!(first.valid_count, 14 * 12);
+        assert_eq!(cache.lock().await.used_bytes, 16 * 12 * 8);
+        drop(rx);
+        loader.await.unwrap();
+
+        // A previously matched sidecar disappearing during a load must
+        // propagate a real error instead of becoming an all-valid view.
+        std::fs::remove_file(sidecar).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let cache = Arc::new(Mutex::new(BatchCache::new(1, 0)));
+        run_loader(views, cache, tx, 7, Some(Arc::new(Semaphore::new(2)))).await;
+        let error = rx.recv().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("Foreground mask"), "{error}");
+    }
 }

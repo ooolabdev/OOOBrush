@@ -9,6 +9,7 @@ use image::DynamicImage;
 use tokio::io::AsyncReadExt;
 
 use super::LoadImage;
+use crate::foreground::ForegroundValidity;
 
 impl LoadImage {
     pub fn enable_geometry(
@@ -50,6 +51,15 @@ impl LoadImage {
     }
 
     pub async fn load_geometry(&self, w: u32, h: u32) -> io::Result<crate::scene::GeometryMaps> {
+        self.load_geometry_with_foreground(w, h, None).await
+    }
+
+    pub(crate) async fn load_geometry_with_foreground(
+        &self,
+        w: u32,
+        h: u32,
+        foreground: Option<&ForegroundValidity>,
+    ) -> io::Result<crate::scene::GeometryMaps> {
         use crate::scene::{GEOMETRY_STRIDE as STRIDE, GeometryMaps};
         use burn::tensor::TensorData;
         let mut maps = GeometryMaps::default();
@@ -82,18 +92,21 @@ impl LoadImage {
             });
             match (index, map) {
                 (0, DynamicImage::ImageLuma16(img)) => {
-                    maps.depth = Some(TensorData::new(
-                        coords
-                            .map(|(x, y)| img.get_pixel(x, y)[0] as f32 / 65535.0)
-                            .collect(),
-                        [gh, gw],
-                    ));
+                    let mut depth: Vec<_> = coords
+                        .map(|(x, y)| img.get_pixel(x, y)[0] as f32 / 65535.0)
+                        .collect();
+                    clear_ignored(&mut depth, 1, gw, foreground, 0.0);
+                    maps.depth = Some(TensorData::new(depth, [gh, gw]));
                 }
                 (2, DynamicImage::ImageLuma16(img)) => {
                     let calibration = self.depth_calibration.ok_or_else(|| {
                         io::Error::other("free-space targets require depth calibration")
                     })?;
-                    let samples: Vec<u16> = coords.map(|(x, y)| img.get_pixel(x, y)[0]).collect();
+                    let mut samples: Vec<u16> =
+                        coords.map(|(x, y)| img.get_pixel(x, y)[0]).collect();
+                    // Ignored observations must not affect the cutoff planes,
+                    // even indirectly through the support quantiles.
+                    clear_ignored(&mut samples, 1, gw, foreground, 0);
                     let mut support: Vec<_> = samples
                         .iter()
                         .copied()
@@ -117,7 +130,7 @@ impl LoadImage {
                     }
                 }
                 (1, DynamicImage::ImageRgb8(img)) => {
-                    let normals = coords
+                    let mut normals: Vec<f32> = coords
                         .flat_map(|(x, y)| {
                             let rgb = img.get_pixel(x, y).0;
                             if rgb == [0, 0, 0] {
@@ -127,6 +140,7 @@ impl LoadImage {
                             }
                         })
                         .collect();
+                    clear_ignored(&mut normals, 3, gw, foreground, 0.0);
                     maps.normals = Some(TensorData::new(normals, [gh, gw, 3]));
                 }
                 _ => {
@@ -138,6 +152,23 @@ impl LoadImage {
             }
         }
         Ok(maps)
+    }
+}
+
+fn clear_ignored<T: Copy>(
+    samples: &mut [T],
+    channels: usize,
+    gw: usize,
+    foreground: Option<&ForegroundValidity>,
+    zero: T,
+) {
+    use crate::scene::GEOMETRY_STRIDE as STRIDE;
+    if let Some(foreground) = foreground {
+        for (index, sample) in samples.chunks_exact_mut(channels).enumerate() {
+            if !foreground.valid_at(index % gw * STRIDE, index / gw * STRIDE) {
+                sample.fill(zero);
+            }
+        }
     }
 }
 
@@ -225,6 +256,76 @@ mod tests {
         assert_eq!(bins[62], 3.);
         for (i, &bin) in bins.iter().enumerate().filter(|(_, b)| **b > 0.) {
             assert!(planes[bin as usize - 1] <= 0.9 * (i * 100) as f32 / 65535. * 2.);
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_foreground_drops_geometry_samples_before_free_space_quantiles() {
+        use crate::foreground::ForegroundValidity;
+        use image::{GrayImage, ImageBuffer, Luma};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["images", "depths", "normals", "free-space"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let write_maps = |ignored_depth: u16, ignored_normal: [u8; 3]| {
+            let depth = ImageBuffer::from_fn(32, 32, |x, y| {
+                Luma([if x < 8 {
+                    ignored_depth
+                } else {
+                    10000 + (x + y * 32) as u16 * 30
+                }])
+            });
+            depth.save(root.join("depths/view.png")).unwrap();
+            depth.save(root.join("free-space/view.png")).unwrap();
+            RgbImage::from_fn(32, 32, |x, _| {
+                Rgb(if x < 8 {
+                    ignored_normal
+                } else {
+                    [128, 128, 255]
+                })
+            })
+            .save(root.join("normals/view.png"))
+            .unwrap();
+        };
+        write_maps(800, [255, 0, 128]);
+        let vfs = Arc::new(BrushVfs::from_path(root).await.unwrap());
+        let files = vfs.file_paths().collect();
+        let mut input = LoadImage::new(vfs, "images/view.jpg".into(), None, 32, None, false);
+        input.enable_geometry(&files, true, true, true).unwrap();
+        input.depth_calibration = Some(crate::scene::DepthCalibration {
+            scale: 3.,
+            confidence: 1.,
+        });
+        let validity = ForegroundValidity::from_mask(&GrayImage::from_fn(32, 32, |x, _| {
+            Luma([if x < 8 { 0 } else { 255 }])
+        }));
+        let a = input
+            .load_geometry_with_foreground(32, 32, Some(&validity))
+            .await
+            .unwrap();
+        write_maps(60000, [0, 255, 10]);
+        let b = input
+            .load_geometry_with_foreground(32, 32, Some(&validity))
+            .await
+            .unwrap();
+        assert_eq!(a.depth, b.depth);
+        assert_eq!(a.normals, b.normals);
+        assert_eq!(a.free_space, b.free_space);
+        let depth = a.depth.unwrap();
+        let normals = a.normals.unwrap();
+        let (_, channels) = a.free_space.unwrap();
+        for i in 0..64 {
+            if i % 8 < 2 {
+                assert_eq!(depth.as_slice::<f32>().unwrap()[i], 0.);
+                assert_eq!(channels.as_slice::<f32>().unwrap()[i], 0.);
+                assert_eq!(
+                    &normals.as_slice::<f32>().unwrap()[i * 3..i * 3 + 3],
+                    &[0.; 3]
+                );
+            } else {
+                assert!(depth.as_slice::<f32>().unwrap()[i] > 0.);
+            }
         }
     }
 }

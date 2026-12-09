@@ -6,8 +6,8 @@
 //! matching is covered by the integration training tests in `brush-bench-test`.
 
 use brush_loss::{
-    ImageLossConfig, TILE_SIZE, image_loss, image_loss_eval, image_loss_partials, psnr,
-    psnr_from_mse,
+    ImageLossConfig, TILE_SIZE, image_loss, image_loss_eval, image_loss_foreground_eval,
+    image_loss_foreground_partials, image_loss_partials, psnr, psnr_from_mse,
 };
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use wasm_bindgen_test::wasm_bindgen_test;
@@ -300,4 +300,324 @@ async fn partials_gradient_matches_finite_difference() {
         "loss gradient mismatches:\n  {}",
         failed.join("\n  ")
     );
+}
+
+/// Independent direct 11x11 reference for the CPU-prepared validity codes.
+fn foreground_codes(h: usize, w: usize, valid: impl Fn(usize, usize) -> bool) -> Vec<i32> {
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| (y, x)))
+        .map(|(y, x)| {
+            if !valid(y, x) {
+                0
+            } else if (y.saturating_sub(5)..=(y + 5).min(h - 1))
+                .all(|sy| (x.saturating_sub(5)..=(x + 5).min(w - 1)).all(|sx| valid(sy, sx)))
+            {
+                3
+            } else {
+                1
+            }
+        })
+        .collect()
+}
+
+fn code_tensor(codes: &[i32], h: usize, w: usize, device: &Device) -> Tensor<2, Int> {
+    Tensor::from_data(TensorData::new(codes.to_vec(), [h, w]), device)
+}
+
+async fn strict_partials_and_gradient(
+    rgba: &[f32],
+    gt_bytes: &[u8],
+    codes: &[i32],
+    h: usize,
+    w: usize,
+    cfg: ImageLossConfig,
+    device: &Device,
+) -> (Vec<f32>, Vec<f32>) {
+    let pred = Tensor::<1>::from_floats(rgba, device)
+        .reshape([h, w, 4])
+        .require_grad();
+    let gt = gt_packed_from_bytes(gt_bytes, h, w, device);
+    let count = codes.iter().filter(|&&code| code != 0).count();
+    let partials = image_loss_foreground_partials(
+        pred.clone(),
+        gt,
+        code_tensor(codes, h, w, device),
+        count,
+        cfg,
+    );
+    let grads = partials.clone().sum().backward();
+    (
+        to_vec(partials).await,
+        to_vec(pred.grad(&grads).expect("strict gradient")).await,
+    )
+}
+
+#[wasm_bindgen_test(unsupported = tokio::test)]
+async fn strict_foreground_ignored_rgb_alpha_cannot_change_loss_or_gradient() {
+    let device = Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+    let (h, w) = (37, 53); // holes cross 16x16 forward and 8x8 backward tile boundaries
+    let codes = foreground_codes(h, w, |y, x| {
+        !((7..=11).contains(&y) && (14..=19).contains(&x)
+            || (y == 16 && x == 32)
+            || (x == 0 && y == 0))
+    });
+    assert!(codes.contains(&0) && codes.contains(&1) && codes.contains(&3));
+    let mut gt = make_pattern(h, w, 13, 11);
+    let valid_background = (20 * w + 25) * 4;
+    gt[valid_background..valid_background + 4].fill(0);
+    let mut pred: Vec<f32> = make_pattern(h, w, 7, 19)
+        .into_iter()
+        .map(|v| v as f32 / 255.0)
+        .collect();
+    pred[valid_background + 3] = 0.35;
+    let mut changed_gt = gt.clone();
+    let mut changed_pred = pred.clone();
+    for (i, &code) in codes.iter().enumerate() {
+        if code == 0 {
+            for c in 0..4 {
+                changed_gt[i * 4 + c] = 255 - gt[i * 4 + c];
+                changed_pred[i * 4 + c] = 3.0 - pred[i * 4 + c];
+            }
+        }
+    }
+    for (l1, ssim, alpha) in [(1., 0., 0.), (0., 0., 0.7), (0., -1., 0.), (0.8, -0.2, 0.7)] {
+        let cfg = ImageLossConfig {
+            l1_weight: l1,
+            ssim_weight: ssim,
+            composite_bg: Some(glam::vec3(0.17, 0.29, 0.41)),
+            mask: false,
+            alpha_weight: alpha,
+        };
+        let (a, ga) = strict_partials_and_gradient(&pred, &gt, &codes, h, w, cfg, &device).await;
+        let (b, gb) =
+            strict_partials_and_gradient(&changed_pred, &changed_gt, &codes, h, w, cfg, &device)
+                .await;
+        for (&a, &b) in a.iter().zip(&b) {
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() < 1e-7,
+                "ignored value leaked into loss for {cfg:?}: {a} vs {b}"
+            );
+        }
+        for (i, (&a, &b)) in ga.iter().zip(&gb).enumerate() {
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() < 1e-7,
+                "ignored value leaked into gradient at {i} for {cfg:?}: {a} vs {b}"
+            );
+            if codes[i / 4] == 0 || (i % 4 == 3 && alpha == 0.) {
+                assert_eq!((a, b), (0., 0.));
+            }
+        }
+        assert!(
+            ga.iter().any(|&g| g.abs() > 1e-7),
+            "valid supervision disappeared"
+        );
+        if alpha > 0. {
+            assert!(
+                ga[valid_background + 3] > 0.,
+                "a real valid background must still train transparency"
+            );
+        }
+    }
+}
+
+#[wasm_bindgen_test(unsupported = tokio::test)]
+async fn strict_foreground_full_windows_match_original_and_other_centers_use_l1() {
+    let device = Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+    let (h, w) = (29, 43);
+    let codes = foreground_codes(h, w, |y, x| {
+        !((12..=16).contains(&y) && (15..=17).contains(&x))
+    });
+    let count = codes.iter().filter(|&&c| c != 0).count();
+    let pixels = code_tensor(&codes, h, w, &device);
+    let bytes = make_pattern(h, w, 19, 29);
+    let rgba: Vec<f32> = bytes.iter().map(|&b| b as f32 / 255.).collect();
+    let gt = gt_packed_from_bytes(&make_pattern(h, w, 7, 13), h, w, &device);
+    let pred = Tensor::<1>::from_floats(rgba.as_slice(), &device).reshape([h, w, 4]);
+    let cfg = ImageLossConfig {
+        l1_weight: 0.8,
+        ssim_weight: -0.2,
+        composite_bg: Some(glam::vec3(0.1, 0.2, 0.3)),
+        mask: false,
+        alpha_weight: 0.7,
+    };
+    let mixed = to_vec(image_loss_eval(pred.clone(), gt.clone(), cfg)).await;
+    let l1 = to_vec(image_loss_eval(
+        pred.clone(),
+        gt.clone(),
+        ImageLossConfig {
+            l1_weight: 1.,
+            ssim_weight: 0.,
+            ..cfg
+        },
+    ))
+    .await;
+    let strict_tensor =
+        image_loss_foreground_eval(pred.clone(), gt.clone(), pixels.clone(), count, cfg);
+    let strict = to_vec(strict_tensor.clone()).await;
+    for (i, &code) in codes.iter().enumerate() {
+        for c in 0..4 {
+            let at = i * 4 + c;
+            let expected = if code == 0 {
+                0.
+            } else if code == 3 || c == 3 {
+                mixed[at]
+            } else {
+                l1[at]
+            };
+            assert!(
+                (strict[at] - expected).abs() < 2e-6,
+                "pixel {i}, code {code}, channel {c}: {} vs {expected}",
+                strict[at]
+            );
+        }
+    }
+    let channel_sums = to_vec(strict_tensor.sum_dims(&[0, 1]).reshape([4])).await;
+    let partial_sums = to_vec(
+        image_loss_foreground_partials(pred.clone(), gt.clone(), pixels, count, cfg)
+            .sum_dim(1)
+            .reshape([4]),
+    )
+    .await;
+    for c in 0..4 {
+        let weight = if c == 3 {
+            cfg.alpha_weight / count as f32
+        } else {
+            1. / (3. * count as f32)
+        };
+        assert!((channel_sums[c] * weight - partial_sums[c]).abs() < 2e-6);
+    }
+
+    // An all-valid mask has the same objective and VJP as the original path.
+    let all = vec![3; h * w];
+    let (strict_p, strict_g) =
+        strict_partials_and_gradient(&rgba, &make_pattern(h, w, 7, 13), &all, h, w, cfg, &device)
+            .await;
+    let pred = pred.require_grad();
+    let base_p = image_loss_partials(pred.clone(), gt, cfg);
+    let base_g = to_vec(pred.grad(&base_p.clone().sum().backward()).unwrap()).await;
+    for (&a, &b) in strict_p.iter().zip(&to_vec(base_p).await) {
+        assert!((a - b).abs() < 1e-7);
+    }
+    for (&a, &b) in strict_g.iter().zip(&base_g) {
+        assert!((a - b).abs() < 1e-7);
+    }
+}
+
+#[wasm_bindgen_test(unsupported = tokio::test)]
+async fn strict_foreground_no_ssim_windows_is_l1_and_has_no_ssim_metric() {
+    let device = Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+    let (h, w) = (12, 16);
+    let codes = foreground_codes(h, w, |y, x| (x + y) % 2 == 0);
+    assert!(!codes.contains(&3));
+    let gt = make_pattern(h, w, 3, 7);
+    let pred: Vec<f32> = make_pattern(h, w, 11, 19)
+        .into_iter()
+        .map(|x| x as f32 / 255.)
+        .collect();
+    let cfg = ImageLossConfig {
+        l1_weight: 1.,
+        ssim_weight: 0.,
+        composite_bg: None,
+        mask: false,
+        alpha_weight: 0.5,
+    };
+    let (l1, g_l1) = strict_partials_and_gradient(&pred, &gt, &codes, h, w, cfg, &device).await;
+    let (fallback, g_fallback) = strict_partials_and_gradient(
+        &pred,
+        &gt,
+        &codes,
+        h,
+        w,
+        ImageLossConfig {
+            l1_weight: 0.,
+            ssim_weight: -1.,
+            ..cfg
+        },
+        &device,
+    )
+    .await;
+    assert_eq!(l1, fallback);
+    for (&a, &b) in g_l1.iter().zip(&g_fallback) {
+        assert!((a - b).abs() < 1e-7);
+    }
+    let pred = Tensor::<1>::from_floats(pred.as_slice(), &device).reshape([h, w, 4]);
+    let map = image_loss_foreground_eval(
+        pred,
+        gt_packed_from_bytes(&gt, h, w, &device),
+        code_tensor(&codes, h, w, &device),
+        h * w / 2,
+        ssim_only_cfg(),
+    );
+    assert!(to_vec(map).await.iter().all(|&v| v == 0.));
+}
+
+#[wasm_bindgen_test(unsupported = tokio::test)]
+async fn strict_foreground_partial_vjp_matches_finite_differences_across_mask_boundary() {
+    let device = Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+    let (h, w) = (25, 37);
+    let codes = foreground_codes(h, w, |y, x| {
+        !((8..=11).contains(&y) && (14..=17).contains(&x))
+    });
+    let count = codes.iter().filter(|&&c| c != 0).count();
+    let pixels = code_tensor(&codes, h, w, &device);
+    let gt = gt_packed_from_bytes(&make_pattern(h, w, 11, 23), h, w, &device);
+    let rgba: Vec<f32> = make_pattern(h, w, 5, 7)
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| (b as f32 / 255. + 0.013 * ((i % 7) as f32 + 1.)).min(0.97))
+        .collect();
+    let cfg = ImageLossConfig {
+        l1_weight: 0.8,
+        ssim_weight: -0.2,
+        composite_bg: None,
+        mask: false,
+        alpha_weight: 0.7,
+    };
+    let tiles = w.div_ceil(TILE_SIZE) * h.div_ceil(TILE_SIZE);
+    // Includes ignored, L1-only centers that receive nearby valid SSIM
+    // gradients, a fully valid window, a border, and real alpha matching.
+    for (y, x, c) in [
+        (9, 15, 0),
+        (9, 18, 1),
+        (16, 16, 2),
+        (20, 30, 0),
+        (0, 0, 1),
+        (9, 18, 3),
+    ] {
+        let mut weights = vec![0.; 4 * tiles];
+        for (tile, v) in weights[c * tiles..(c + 1) * tiles].iter_mut().enumerate() {
+            *v = 1. + tile as f32 / tiles as f32;
+        }
+        let weights = Tensor::<1>::from_floats(weights.as_slice(), &device).reshape([4, tiles]);
+        let loss_of = |data: &[f32]| {
+            let pred = Tensor::<1>::from_floats(data, &device).reshape([h, w, 4]);
+            (image_loss_foreground_partials(pred, gt.clone(), pixels.clone(), count, cfg)
+                * weights.clone())
+            .sum()
+        };
+        let pred = Tensor::<1>::from_floats(rgba.as_slice(), &device)
+            .reshape([h, w, 4])
+            .require_grad();
+        let loss =
+            (image_loss_foreground_partials(pred.clone(), gt.clone(), pixels.clone(), count, cfg)
+                * weights.clone())
+            .sum();
+        let grad = to_vec(pred.grad(&loss.backward()).unwrap()).await;
+        let index = (y * w + x) * 4 + c;
+        let eps = 0.002;
+        let mut plus = rgba.clone();
+        plus[index] += eps;
+        let mut minus = rgba.clone();
+        minus[index] -= eps;
+        let numerical = (loss_of(&plus).into_scalar_async::<f32>().await.unwrap()
+            - loss_of(&minus).into_scalar_async::<f32>().await.unwrap())
+            / (2. * eps);
+        let analytical = grad[index];
+        let tolerance = 2e-5 + 0.05 * numerical.abs().max(analytical.abs());
+        assert!(
+            (numerical - analytical).abs() <= tolerance,
+            "pixel ({y},{x}) c={c} code={} numerical {numerical} analytical {analytical}",
+            codes[y * w + x]
+        );
+    }
 }

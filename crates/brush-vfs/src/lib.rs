@@ -126,6 +126,10 @@ impl Debug for VfsContainer {
 #[derive(Debug)]
 pub struct BrushVfs {
     lookup: HashMap<PathKey, PathBuf>,
+    // Keep names (not contents) before the case-insensitive lookup collapses
+    // collisions. Strict dataset protocols need to detect ambiguous entries,
+    // including duplicate ZIP filenames and files without an extension.
+    raw_files: Vec<PathBuf>,
     container: VfsContainer,
 }
 
@@ -162,6 +166,12 @@ impl BrushVfs {
         self.lookup.values().cloned()
     }
 
+    /// File names as supplied by the source, prior to normalization/deduplication.
+    /// Ordinary dataset lookup continues to use `file_paths`/`iter_files`.
+    pub fn raw_file_paths(&self) -> &[PathBuf] {
+        &self.raw_files
+    }
+
     pub async fn from_reader(
         mut reader: impl DynRead + 'static,
         name: Option<String>,
@@ -178,6 +188,7 @@ impl BrushVfs {
 
             Ok(Self {
                 lookup: lookup_from_paths(std::slice::from_ref(&path)),
+                raw_files: vec![path],
                 container: VfsContainer::Streaming {
                     reader: Arc::new(Mutex::new(Some(reader))),
                 },
@@ -185,13 +196,18 @@ impl BrushVfs {
         } else if peek.starts_with(b"PK") {
             let mut zip_reader = ZipFileReader::new(reader.compat());
             let mut entries = HashMap::new();
+            let mut raw_files = Vec::new();
 
             while let Some(mut entry) = zip_reader.next_with_entry().await.map_err(zip_error)? {
                 if let Ok(filename) = entry.reader().entry().filename().clone().as_str() {
+                    let path = PathBuf::from(filename);
+                    if !entry.reader().entry().dir().map_err(zip_error)? {
+                        raw_files.push(path.clone());
+                    }
                     let mut data = vec![];
                     let mut reader = entry.reader_mut().compat();
                     reader.read_to_end(&mut data).await?;
-                    entries.insert(PathBuf::from(filename), Arc::new(data));
+                    entries.insert(path, Arc::new(data));
                     zip_reader = entry.skip().await.map_err(zip_error)?;
                 } else {
                     zip_reader = entry.skip().await.map_err(zip_error)?;
@@ -204,6 +220,7 @@ impl BrushVfs {
 
             Ok(Self {
                 lookup: lookup_from_paths(&path_bufs),
+                raw_files,
                 container: VfsContainer::InMemory { entries },
             })
         } else if peek.starts_with(b"<!DOCTYPE html>") {
@@ -256,6 +273,7 @@ impl BrushVfs {
             let files = walk_dir(dir).await?;
             Ok(Self {
                 lookup: lookup_from_paths(&files),
+                raw_files: files,
                 container: VfsContainer::Directory {
                     base_path: dir.to_path_buf(),
                 },
@@ -274,6 +292,7 @@ impl BrushVfs {
 
         Ok(Self {
             lookup: lookup_from_paths(&paths),
+            raw_files: paths,
             container: VfsContainer::Directory { dir_handle },
         })
     }
@@ -394,6 +413,7 @@ impl BrushVfs {
     pub fn empty() -> Self {
         Self {
             lookup: HashMap::new(),
+            raw_files: Vec::new(),
             container: VfsContainer::InMemory {
                 entries: HashMap::new(),
             },
@@ -406,13 +426,14 @@ impl BrushVfs {
         let lookup = lookup_from_paths(&paths);
 
         let entries = paths
-            .into_iter()
+            .iter()
             .filter(|p| p.extension().is_some())
-            .map(|p| (p, Arc::new(Vec::new())))
+            .map(|p| (p.clone(), Arc::new(Vec::new())))
             .collect();
 
         Self {
             lookup,
+            raw_files: paths,
             container: VfsContainer::InMemory { entries },
         }
     }
@@ -511,6 +532,40 @@ mod tests {
             vfs.reader_at_path(Path::new("nonexistent.txt"))
                 .await
                 .is_err()
+        );
+    }
+
+    #[wasm_bindgen_test(unsupported = tokio::test)]
+    async fn raw_file_names_preserve_duplicate_zip_entries() {
+        use async_zip::base::write::ZipFileWriter;
+        use async_zip::{Compression, ZipEntryBuilder};
+        let mut data = Vec::new();
+        let mut writer = ZipFileWriter::new(&mut data);
+        for name in [
+            "foreground_masks/a.jpg.png",
+            "foreground_masks/a.jpg.png",
+            "foreground_masks/other",
+        ] {
+            writer
+                .write_entry_whole(
+                    ZipEntryBuilder::new(name.into(), Compression::Stored),
+                    b"data",
+                )
+                .await
+                .unwrap();
+        }
+        writer.close().await.unwrap();
+        let vfs = BrushVfs::from_reader(Cursor::new(data), None)
+            .await
+            .unwrap();
+        assert_eq!(vfs.file_count(), 1, "legacy lookup behavior unchanged");
+        assert_eq!(
+            vfs.raw_file_paths(),
+            &[
+                PathBuf::from("foreground_masks/a.jpg.png"),
+                PathBuf::from("foreground_masks/a.jpg.png"),
+                PathBuf::from("foreground_masks/other")
+            ]
         );
     }
 

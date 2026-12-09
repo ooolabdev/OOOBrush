@@ -75,6 +75,16 @@ pub(crate) async fn train_stream(
     }
 
     let mut dataset = load_result.dataset;
+    let has_foreground = dataset
+        .train
+        .views
+        .iter()
+        .chain(dataset.eval.iter().flat_map(|scene| scene.views.iter()))
+        .any(|view| view.image.has_foreground_mask());
+    anyhow::ensure!(
+        !has_foreground || train_stream_config.train_config.lpips_loss_weight <= 0.0,
+        "LPIPS is not supported with strict foreground masks; set --lpips-loss-weight 0"
+    );
     let geometry_weights = crate::geometry_inputs::prepare_for_training(
         &vfs,
         &mut dataset.train,
@@ -308,7 +318,9 @@ pub(crate) async fn train_stream(
             diagnostics.stage("lod-decimation", Some(iter + 1));
             diagnostics.counts(before, Some(target_count));
             log::info!("LOD {current_lod}/{lod_levels}: Computing sensitivity scores...");
-            let scores = compute_pup_scores(splats.clone(), &dataset.train, device).await;
+            let scores = compute_pup_scores(splats.clone(), &dataset.train, device)
+                .await
+                .context("Computing LOD sensitivity scores")?;
             splats = decimate_to_count(splats, &scores, target_count).await;
             diagnostics.counts(splats.num_splats(), None);
             slot.set(0, splats.clone());
@@ -741,17 +753,19 @@ async fn run_eval(
     let mut psnr = 0.0;
     let mut ssim = 0.0;
     let mut count = 0;
+    let mut ssim_count = 0;
     log::info!("Running evaluation for iteration {iter}");
 
     for (i, view) in eval_scene.views.iter().enumerate() {
         brush_async::yield_now().await;
 
-        let eval_img = view.image.load().await?;
+        let (eval_img, foreground) = view.image.load_for_training().await?;
         let sample = eval_stats(
             splats.clone(),
             &view.camera,
             eval_img,
             view.image.alpha_mode(),
+            foreground,
             device,
         )
         .await
@@ -759,7 +773,10 @@ async fn run_eval(
 
         count += 1;
         psnr += sample.psnr.clone().into_scalar_async::<f32>().await?;
-        ssim += sample.ssim.clone().into_scalar_async::<f32>().await?;
+        if let Some(value) = &sample.ssim {
+            ssim += value.clone().into_scalar_async::<f32>().await?;
+            ssim_count += 1;
+        }
 
         #[cfg(not(target_family = "wasm"))]
         if let Some(path) = &save_path {
@@ -783,15 +800,21 @@ async fn run_eval(
             .await?;
     }
     psnr /= count as f32;
-    ssim /= count as f32;
+    let ssim = (ssim_count > 0).then(|| ssim / ssim_count as f32);
     visualize.log_eval_stats(iter, psnr, ssim)?;
-    emitter
-        .emit(ProcessMessage::TrainMessage(TrainMessage::EvalResult {
-            iter,
-            avg_psnr: psnr,
-            avg_ssim: ssim,
-        }))
-        .await;
+    if let Some(ssim) = ssim {
+        emitter
+            .emit(ProcessMessage::TrainMessage(TrainMessage::EvalResult {
+                iter,
+                avg_psnr: psnr,
+                avg_ssim: ssim,
+            }))
+            .await;
+    } else {
+        // Keep the existing combined metric message contract. No finite SSIM
+        // value is defined when every eval view has no valid window.
+        log::info!("Eval iter {iter}: PSNR {psnr}, SSIM unavailable (no valid windows)");
+    }
 
     Ok(())
 }

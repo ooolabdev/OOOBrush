@@ -46,6 +46,10 @@ pub struct LoadDatasetConfig {
     /// Invert mask images, so white means "ignore this pixel" instead of "keep it".
     #[arg(long, help_heading = "Dataset Options", default_value = "false")]
     pub invert_masks: bool,
+    /// Ignore pixels using independent binary `foreground_masks/<full image name>.png` sidecars (COLMAP `sparse/0`).
+    #[arg(long, help_heading = "Dataset Options")]
+    #[serde(default)]
+    pub foreground_masks: bool,
     /// Dataset units per metre. Camera positions and initial splats are divided
     /// by this on load so training runs in metres, and exports multiply back.
     /// E.g. 1000 for a scene reconstructed in millimetres.

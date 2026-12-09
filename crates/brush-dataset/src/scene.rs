@@ -4,6 +4,8 @@ use glam::{Affine3A, Vec3, vec3};
 use image::DynamicImage;
 use std::sync::Arc;
 
+use crate::foreground::ForegroundValidity;
+
 pub use crate::load_image::LoadImage;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -139,6 +141,8 @@ fn pack_rgba(img: &image::RgbaImage, premultiply: bool) -> Vec<i32> {
 pub struct SceneBatch {
     /// `[H, W]` u32, each entry packs `[r g b a]` u8.
     pub img_packed: TensorData,
+    /// Independent foreground validity; never encoded into the RGBA alpha byte.
+    pub foreground: Option<ForegroundValidity>,
     pub geometry: GeometryMaps,
     /// True when the source image had an alpha channel that the trainer
     /// should consume (mask weight, alpha-matching loss, bg compositing).
@@ -168,6 +172,7 @@ impl SceneBatch {
     /// Host bytes the packed image occupies.
     pub fn packed_bytes(&self) -> u64 {
         std::iter::once(&self.img_packed)
+            .chain(self.foreground.iter().map(|f| &f.codes))
             .chain(self.geometry.depth.iter())
             .chain(self.geometry.normals.iter())
             .chain(

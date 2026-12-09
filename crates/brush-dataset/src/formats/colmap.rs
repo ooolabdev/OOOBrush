@@ -26,6 +26,10 @@ use brush_serde::{ParseMetadata, SplatData, SplatMessage};
 use brush_vfs::BrushVfs;
 use colmap_reader::{ColmapCamera, ColmapCameraModel};
 
+#[path = "foreground_colmap.rs"]
+mod foreground_colmap;
+use foreground_colmap::StrictColmapFiles;
+
 /// COLMAP can emit several independent sparse reconstructions (`sparse/0`,
 /// `sparse/1`, ...) when the image graph is disconnected. They share no
 /// coordinate frame and cannot be merged here, so we pick the one that
@@ -106,18 +110,46 @@ pub(crate) async fn load_dataset(
 ) -> Option<Result<DatasetLoadResult, FormatError>> {
     log::info!("Loading colmap dataset");
 
-    let cam_path = select_colmap_model(&vfs).await?;
-    let dir = cam_path
-        .parent()
-        .expect("colmap cameras file must have a parent");
-    let is_binary = cam_path.extension().and_then(|e| e.to_str()) == Some("bin");
-    let img_path = dir.join(if is_binary {
-        "images.bin"
+    // Prepared strict datasets bind the sidecars to the authoritative sparse/0
+    // names. Keep the general largest-model heuristic for every legacy input.
+    let strict = if load_args.foreground_masks {
+        match StrictColmapFiles::new(&vfs) {
+            Ok(files) => Some(files),
+            Err(e) => return Some(Err(e)),
+        }
     } else {
-        "images.txt"
-    });
+        None
+    };
+    let (cam_path, img_path) = if let Some(files) = &strict {
+        match files.model_paths() {
+            Ok(paths) => paths,
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        let cam_path = select_colmap_model(&vfs).await?;
+        let dir = cam_path
+            .parent()
+            .expect("colmap cameras file must have a parent");
+        let is_binary = cam_path.extension().and_then(|e| e.to_str()) == Some("bin");
+        let img_path = dir.join(if is_binary {
+            "images.bin"
+        } else {
+            "images.txt"
+        });
+        (cam_path, img_path)
+    };
 
-    Some(load_dataset_inner(vfs, load_args, cam_path, img_path, load_initial_cloud).await)
+    Some(
+        load_dataset_inner(
+            vfs,
+            load_args,
+            cam_path,
+            img_path,
+            load_initial_cloud,
+            strict,
+        )
+        .await,
+    )
 }
 
 async fn load_dataset_inner(
@@ -126,12 +158,14 @@ async fn load_dataset_inner(
     cam_path: PathBuf,
     img_path: PathBuf,
     load_initial_cloud: bool,
+    strict: Option<StrictColmapFiles>,
 ) -> Result<DatasetLoadResult, FormatError> {
     let is_binary = cam_path.ends_with("cameras.bin");
 
     log::info!("Parsing colmap camera info");
 
     let load_args = load_args.clone();
+    let subsample_points = load_args.subsample_points;
     let vfs = vfs.clone();
 
     let vfs_init = vfs.clone();
@@ -161,6 +195,16 @@ async fn load_dataset_inner(
 
         log::info!("Loading {} images for colmap dataset", img_info_list.len());
 
+        let mut strict_images = if let Some(files) = strict {
+            Some(
+                files
+                    .prepare_views(&vfs, &img_info_list, &load_args)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
         let mut views = Vec::new();
         let mut warnings = Vec::new();
 
@@ -188,12 +232,25 @@ async fn load_dataset_inner(
             let center_uv =
                 center / glam::vec2(colmap_camera.width as f32, colmap_camera.height as f32);
 
-            let Some(path) = find_image_by_name(&vfs, &img_info.name) else {
-                warnings.push(format!("Skipped '{}': image file not found", img_info.name));
-                continue;
+            let image = if let Some(images) = &mut strict_images {
+                images
+                    .remove(&img_info.name)
+                    .expect("validated registered image")
+            } else {
+                let Some(path) = find_image_by_name(&vfs, &img_info.name) else {
+                    warnings.push(format!("Skipped '{}': image file not found", img_info.name));
+                    continue;
+                };
+                let mask_path = find_mask_path(&vfs, path);
+                LoadImage::new(
+                    vfs.clone(),
+                    path.to_path_buf(),
+                    mask_path.map(ToOwned::to_owned),
+                    load_args.max_resolution,
+                    load_args.alpha_mode,
+                    load_args.invert_masks,
+                )
             };
-
-            let mask_path = find_mask_path(&vfs, path);
 
             // Convert w2c to c2w.
             let world_to_cam =
@@ -211,15 +268,6 @@ async fn load_dataset_inner(
                 continue;
             }
 
-            let image = LoadImage::new(
-                vfs.clone(),
-                path.to_path_buf(),
-                mask_path.map(|p| p.to_path_buf()),
-                load_args.max_resolution,
-                load_args.alpha_mode,
-                load_args.invert_masks,
-            );
-
             views.push(SceneView { camera, image });
         }
 
@@ -227,8 +275,6 @@ async fn load_dataset_inner(
 
         Result::<_, FormatError>::Ok((Dataset::from_views(train_views, eval_views), warnings))
     });
-
-    let load_args = load_args.clone();
 
     let init = actor.run(move || async move {
         if !load_initial_cloud {
@@ -248,7 +294,7 @@ async fn load_dataset_inner(
             .await
             .expect("unreachable");
 
-        let step = load_args.subsample_points.unwrap_or(1) as usize;
+        let step = subsample_points.unwrap_or(1) as usize;
         let points_data = colmap_reader::read_points3d(&mut points_file, is_binary, false)
             .await
             .ok()?;
@@ -477,6 +523,7 @@ mod tests {
             subsample_points: None,
             alpha_mode: None,
             invert_masks: false,
+            foreground_masks: false,
             units_per_meter: 1.0,
             max_scene_batch_cache_size: 0,
         }

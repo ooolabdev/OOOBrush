@@ -190,6 +190,26 @@ mod kernels {
         (select(oob, zero, gt_c), select(oob, zero, gt_a))
     }
 
+    /// Codes are prepared at the actual training resolution: 0 ignores RGB
+    /// and alpha, 1 keeps L1/alpha, 3 also permits this SSIM center. Padding
+    /// outside the image is not an ignored pixel; preserve the old SSIM padding.
+    #[cube]
+    fn foreground_code(foreground: &Tensor<u32>, y: u32, x: u32, oob: bool, w: u32) -> u32 {
+        let index = select(oob, 0u32, y * w + x);
+        let code = foreground[index as usize];
+        select(oob, 3u32, code)
+    }
+
+    /// For the training convention (negative SSIM weight), transfer an
+    /// unavailable window's weight back to L1. Positive SSIM weights are
+    /// used by metrics, where an invalid SSIM center contributes zero.
+    #[cube]
+    fn foreground_l1_weight<F: Float>(code: u32, l1_weight: f32, ssim_weight: f32) -> F {
+        let l1 = F::cast_from(l1_weight);
+        let fallback = l1 + F::max(F::cast_from(0.0_f32), -F::cast_from(ssim_weight));
+        select(code == 3u32, l1, fallback)
+    }
+
     /// Map a tile-local position offset by `halo` to global image coords.
     #[cube]
     fn coords(
@@ -230,6 +250,7 @@ mod kernels {
     pub fn image_loss_forward_kernel<F: Float>(
         pred: &Tensor<F>,
         gt_packed: &Tensor<u32>,
+        foreground: ComptimeOption<&Tensor<u32>>,
         loss_map: &mut Tensor<F>,
         partials: &mut Tensor<F>,
         h: u32,
@@ -264,6 +285,14 @@ mod kernels {
                 v = F::abs(pred[idx] - gt_a);
                 if mask {
                     v = v * gt_a;
+                }
+                #[comptime]
+                if let ComptimeOption::Some(fg) = foreground {
+                    v = select(
+                        foreground_code(fg, pix_y, pix_x, false, w) != 0u32,
+                        v,
+                        F::cast_from(0.0_f32),
+                    );
                 }
             }
             if reduce {
@@ -308,13 +337,22 @@ mod kernels {
                 let local_y = tid / SHARED_X;
                 let local_x = tid % SHARED_X;
                 let (gy, gx, oob) = coords(tile_y0, tile_x0, local_y, local_x, HALO, h, w);
-                let pv = read_pred::<F>(pred, c, gy, gx, oob, cn, w);
+                let mut pv = read_pred::<F>(pred, c, gy, gx, oob, cn, w);
                 let (gt_c, gt_a) = read_gt::<F>(gt_packed, c, gy, gx, oob, w);
-                let gt_eff = if composite {
+                let mut gt_eff = if composite {
                     gt_c + (F::cast_from(1.0_f32) - gt_a) * bg_c
                 } else {
                     gt_c
                 };
+                #[comptime]
+                if let ComptimeOption::Some(fg) = foreground {
+                    let ignored = foreground_code(fg, gy, gx, oob, w) == 0u32;
+                    // Select actual zero, rather than multiplying a potentially
+                    // nonfinite value by zero. No ignored observation enters
+                    // the convolution, including in the discarded windows.
+                    pv = select(ignored, F::cast_from(0.0_f32), pv);
+                    gt_eff = select(ignored, F::cast_from(0.0_f32), gt_eff);
+                }
                 let base = ((local_y * SHARED_X + local_x) * 2u32) as usize;
                 s_tile[base] = pv;
                 s_tile[base + 1] = gt_eff;
@@ -417,6 +455,13 @@ mod kernels {
             let p2 = s_tile[centre * 2 + 1];
             let l1 = F::abs(p1 - p2);
             let mut loss_v = F::cast_from(l1_weight) * l1 + F::cast_from(ssim_weight) * val;
+            #[comptime]
+            if let ComptimeOption::Some(fg) = foreground {
+                let code = foreground_code(fg, pix_y, pix_x, false, w);
+                let fallback = foreground_l1_weight::<F>(code, l1_weight, ssim_weight) * l1;
+                loss_v = select(code == 3u32, loss_v, fallback);
+                loss_v = select(code == 0u32, zero, loss_v);
+            }
             if mask {
                 let (_, gt_a) = read_gt::<F>(gt_packed, c, pix_y, pix_x, false, w);
                 loss_v = loss_v * gt_a;
@@ -449,6 +494,7 @@ mod kernels {
     pub fn image_loss_backward_kernel<F: Float>(
         pred: &Tensor<F>,
         gt_packed: &Tensor<u32>,
+        foreground: ComptimeOption<&Tensor<u32>>,
         dl_dpartials: &Tensor<F>,
         dl_dpred: &mut Tensor<F>,
         h: u32,
@@ -502,6 +548,14 @@ mod kernels {
                     }
                     g = sign * chain;
                 }
+                #[comptime]
+                if let ComptimeOption::Some(fg) = foreground {
+                    g = select(
+                        foreground_code(fg, pix_y, pix_x, false, w) == 0u32,
+                        F::cast_from(0.0_f32),
+                        g,
+                    );
+                }
                 dl_dpred[idx] = g;
             }
             terminate!();
@@ -535,13 +589,19 @@ mod kernels {
                 let local_y = tid / EXT_X_BWD;
                 let local_x = tid % EXT_X_BWD;
                 let (gy, gx, oob) = coords(tile_y0, tile_x0, local_y, local_x, 2u32 * HALO, h, w);
-                let pv = read_pred::<F>(pred, c, gy, gx, oob, cn, w);
+                let mut pv = read_pred::<F>(pred, c, gy, gx, oob, cn, w);
                 let (gt_c, gt_a) = read_gt::<F>(gt_packed, c, gy, gx, oob, w);
-                let gt_eff = if composite {
+                let mut gt_eff = if composite {
                     gt_c + (F::cast_from(1.0_f32) - gt_a) * bg_c
                 } else {
                     gt_c
                 };
+                #[comptime]
+                if let ComptimeOption::Some(fg) = foreground {
+                    let ignored = foreground_code(fg, gy, gx, oob, w) == 0u32;
+                    pv = select(ignored, F::cast_from(0.0_f32), pv);
+                    gt_eff = select(ignored, F::cast_from(0.0_f32), gt_eff);
+                }
                 let base = ((local_y * EXT_X_BWD + local_x) * 2u32) as usize;
                 buf_a[base] = pv;
                 buf_a[base + 1] = gt_eff;
@@ -671,10 +731,22 @@ mod kernels {
                     chain = chain * gt_a;
                 }
 
+                let mut p0 = dmu1 * chain;
+                let mut p1 = dsigma1 * chain;
+                let mut p2 = dsigma12 * chain;
+                #[comptime]
+                if let ComptimeOption::Some(fg) = foreground {
+                    // Crucial: exclude invalid windows BEFORE scattering
+                    // their SSIM derivatives to neighboring pixels.
+                    let use_ssim = !oob && foreground_code(fg, gy, gx, oob, w) == 3u32;
+                    p0 = select(use_ssim, p0, zero);
+                    p1 = select(use_ssim, p1, zero);
+                    p2 = select(use_ssim, p2, zero);
+                }
                 let base = ((part_y * SHARED_X_BWD + part_x) * 3u32) as usize;
-                buf_a[base] = dmu1 * chain;
-                buf_a[base + 1] = dsigma1 * chain;
-                buf_a[base + 2] = dsigma12 * chain;
+                buf_a[base] = p0;
+                buf_a[base + 1] = p1;
+                buf_a[base + 2] = p2;
             }
         }
         sync_cube();
@@ -763,8 +835,21 @@ mod kernels {
             if mask {
                 chain_centre = chain_centre * gt_a;
             }
-            dl_dpred[pix_idx] = F::cast_from(ssim_weight) * ssim_grad
+            let mut gradient = F::cast_from(ssim_weight) * ssim_grad
                 + F::cast_from(l1_weight) * l1_sign * chain_centre;
+            #[comptime]
+            if let ComptimeOption::Some(fg) = foreground {
+                let code = foreground_code(fg, pix_y, pix_x, false, w);
+                // This pixel's own SSIM window may be unavailable while it
+                // still sits inside another valid center's window. Retain
+                // those SSIM derivatives and transfer only its own L1 weight.
+                gradient = F::cast_from(ssim_weight) * ssim_grad
+                    + foreground_l1_weight::<F>(code, l1_weight, ssim_weight)
+                        * l1_sign
+                        * chain_centre;
+                gradient = select(code == 0u32, zero, gradient);
+            }
+            dl_dpred[pix_idx] = gradient;
         }
     }
 
@@ -845,8 +930,7 @@ fn planes(cfg: &ImageLossConfig, cn: u32) -> u32 {
 
 /// Weights that turn the per-tile channel sums into the loss: rgb averaged
 /// over `3·H·W`, alpha over `H·W` times its weight.
-fn channel_weights(cfg: &ImageLossConfig, h: u32, w: u32) -> (f32, f32) {
-    let pixels = (h * w) as f32;
+fn channel_weights(cfg: &ImageLossConfig, pixels: f32) -> (f32, f32) {
     (1.0 / (3.0 * pixels), cfg.alpha_weight / pixels)
 }
 
@@ -884,6 +968,37 @@ pub trait LossOps: Backend {
     fn image_loss_backward(
         pred: FloatTensor<Self>,
         gt_packed: IntTensor<Self>,
+        dl_dpartials: FloatTensor<Self>,
+        cfg: ImageLossConfig,
+    ) -> FloatTensor<Self>;
+
+    // Separate extension hooks keep the ordinary path tensor-free and let
+    // Fusion track the integer validity tensor just like packed GT.
+    #[fusion(dtype = pred, shape = {
+        if *reduce {
+            Shape::new([
+                planes(cfg, pred[2] as u32) as usize,
+                loss_tiles(pred[0], pred[1]),
+            ])
+        } else {
+            pred.clone()
+        }
+    })]
+    fn image_loss_foreground_forward(
+        pred: FloatTensor<Self>,
+        gt_packed: IntTensor<Self>,
+        foreground: IntTensor<Self>,
+        valid_count: usize,
+        cfg: ImageLossConfig,
+        reduce: bool,
+    ) -> FloatTensor<Self>;
+
+    #[fusion(dtype = pred, shape = pred)]
+    fn image_loss_foreground_backward(
+        pred: FloatTensor<Self>,
+        gt_packed: IntTensor<Self>,
+        foreground: IntTensor<Self>,
+        valid_count: usize,
         dl_dpartials: FloatTensor<Self>,
         cfg: ImageLossConfig,
     ) -> FloatTensor<Self>;
@@ -926,6 +1041,28 @@ fn cube_count_3d_bwd(c: u32, h: u32, w: u32) -> burn::cubecl::prelude::CubeCount
     )
 }
 
+fn prepare_foreground(
+    foreground: Option<(CubeTensor, usize)>,
+    h: u32,
+    w: u32,
+) -> (Option<CubeTensor>, f32) {
+    match foreground {
+        Some((codes, valid_count)) => {
+            assert_eq!(
+                codes.shape().as_slice(),
+                &[h as usize, w as usize],
+                "foreground validity must match image dimensions"
+            );
+            assert!(
+                valid_count > 0 && valid_count <= h as usize * w as usize,
+                "foreground loss requires usable pixels"
+            );
+            (Some(into_contiguous(codes)), valid_count as f32)
+        }
+        None => (None, (h * w) as f32),
+    }
+}
+
 /// Runs the forward kernel. `reduce = false` writes the `[H, W, C]` loss map
 /// (alpha channel only when matching); `reduce = true` writes weighted
 /// per-tile partial sums `[planes, tiles]` instead and leaves the map
@@ -935,6 +1072,7 @@ fn launch_image_forward(
     gt_packed: CubeTensor,
     cfg: ImageLossConfig,
     reduce: bool,
+    foreground: Option<(CubeTensor, usize)>,
 ) -> CubeTensor {
     use burn::cubecl::prelude::CubeDim;
 
@@ -942,7 +1080,8 @@ fn launch_image_forward(
     let gt_packed = into_contiguous(gt_packed);
     let (h, w, cn) = image_dims(&pred, &gt_packed);
     let planes = planes(&cfg, cn);
-    let (rgb_weight, alpha_weight) = channel_weights(&cfg, h, w);
+    let (foreground, pixels) = prepare_foreground(foreground, h, w);
+    let (rgb_weight, alpha_weight) = channel_weights(&cfg, pixels);
 
     let composite = cfg.composite_bg.is_some();
     let bg = cfg.composite_bg.unwrap_or(Vec3::ZERO);
@@ -973,6 +1112,7 @@ fn launch_image_forward(
         CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
         pred.into_tensor_arg(),
         gt_packed.into_tensor_arg(),
+        foreground.map(|codes| codes.into_tensor_arg()).into(),
         map.clone().into_tensor_arg(),
         partials.clone().into_tensor_arg(),
         h,
@@ -997,6 +1137,7 @@ fn launch_image_backward(
     gt_packed: CubeTensor,
     dl_dpartials: CubeTensor,
     cfg: ImageLossConfig,
+    foreground: Option<(CubeTensor, usize)>,
 ) -> CubeTensor {
     use burn::cubecl::prelude::CubeDim;
 
@@ -1005,7 +1146,8 @@ fn launch_image_backward(
     let dl_dpartials = into_contiguous(dl_dpartials);
     let (h, w, cn) = image_dims(&pred, &gt_packed);
     let alpha_match = alpha_match(&cfg, cn);
-    let (rgb_weight, alpha_weight) = channel_weights(&cfg, h, w);
+    let (foreground, pixels) = prepare_foreground(foreground, h, w);
+    let (rgb_weight, alpha_weight) = channel_weights(&cfg, pixels);
     assert_eq!(
         dl_dpartials.shape().as_slice(),
         &[
@@ -1032,6 +1174,7 @@ fn launch_image_backward(
         CubeDim::new_2d(kernels::BLOCK_X_BWD, kernels::BLOCK_Y_BWD),
         pred.into_tensor_arg(),
         gt_packed.into_tensor_arg(),
+        foreground.map(|codes| codes.into_tensor_arg()).into(),
         dl_dpartials.into_tensor_arg(),
         dl_dpred.clone().into_tensor_arg(),
         h,
@@ -1096,7 +1239,7 @@ impl LossOps for CubeBackend {
         cfg: ImageLossConfig,
         reduce: bool,
     ) -> FloatTensor<Self> {
-        launch_image_forward(pred, gt_packed, cfg, reduce)
+        launch_image_forward(pred, gt_packed, cfg, reduce, None)
     }
 
     fn image_loss_backward(
@@ -1105,7 +1248,41 @@ impl LossOps for CubeBackend {
         dl_dpartials: FloatTensor<Self>,
         cfg: ImageLossConfig,
     ) -> FloatTensor<Self> {
-        launch_image_backward(pred, gt_packed, dl_dpartials, cfg)
+        launch_image_backward(pred, gt_packed, dl_dpartials, cfg, None)
+    }
+
+    fn image_loss_foreground_forward(
+        pred: FloatTensor<Self>,
+        gt_packed: IntTensor<Self>,
+        foreground: IntTensor<Self>,
+        valid_count: usize,
+        cfg: ImageLossConfig,
+        reduce: bool,
+    ) -> FloatTensor<Self> {
+        launch_image_forward(
+            pred,
+            gt_packed,
+            cfg,
+            reduce,
+            Some((foreground, valid_count)),
+        )
+    }
+
+    fn image_loss_foreground_backward(
+        pred: FloatTensor<Self>,
+        gt_packed: IntTensor<Self>,
+        foreground: IntTensor<Self>,
+        valid_count: usize,
+        dl_dpartials: FloatTensor<Self>,
+        cfg: ImageLossConfig,
+    ) -> FloatTensor<Self> {
+        launch_image_backward(
+            pred,
+            gt_packed,
+            dl_dpartials,
+            cfg,
+            Some((foreground, valid_count)),
+        )
     }
 
     fn unpack_gt_rgb(gt_packed: IntTensor<Self>, composite_bg: Option<Vec3>) -> FloatTensor<Self> {
@@ -1120,6 +1297,7 @@ struct ImageLossBackward;
 struct ImageLossState<B: Backend> {
     pred: FloatTensor<B>,
     gt_packed: IntTensor<B>,
+    foreground: Option<(IntTensor<B>, usize)>,
     cfg: ImageLossConfig,
 }
 
@@ -1135,7 +1313,18 @@ impl<B: Backend + LossOps> Backward<B, 1> for ImageLossBackward {
         let state = ops.state;
         let dl_dpartials = grads.consume::<B>(&ops.node);
         let [pred_parent] = ops.parents;
-        let dl_dpred = B::image_loss_backward(state.pred, state.gt_packed, dl_dpartials, state.cfg);
+        let dl_dpred = if let Some((foreground, valid_count)) = state.foreground {
+            B::image_loss_foreground_backward(
+                state.pred,
+                state.gt_packed,
+                foreground,
+                valid_count,
+                dl_dpartials,
+                state.cfg,
+            )
+        } else {
+            B::image_loss_backward(state.pred, state.gt_packed, dl_dpartials, state.cfg)
+        };
         if let Some(node) = pred_parent {
             grads.register::<B>(node.id, dl_dpred);
         }
@@ -1165,6 +1354,39 @@ pub fn image_loss_partials(
         true,
     );
     Tensor::<2>::from_dispatch(partials)
+}
+
+/// Strict foreground image loss. `foreground` is [H,W] of codes 0 (ignore),
+/// 1 (valid L1/alpha), or 3 (also valid SSIM window). Counts are computed
+/// during CPU image loading; no GPU reduction/readback is needed for them.
+/// Both RGB and real alpha are averaged over the valid pixels only.
+pub fn image_loss_foreground(
+    pred: Tensor<3>,
+    gt_packed: Tensor<2, Int>,
+    foreground: Tensor<2, Int>,
+    valid_count: usize,
+    cfg: ImageLossConfig,
+) -> Tensor<1> {
+    image_loss_foreground_partials(pred, gt_packed, foreground, valid_count, cfg).sum()
+}
+
+pub fn image_loss_foreground_partials(
+    pred: Tensor<3>,
+    gt_packed: Tensor<2, Int>,
+    foreground: Tensor<2, Int>,
+    valid_count: usize,
+    cfg: ImageLossConfig,
+) -> Tensor<2> {
+    Tensor::from_dispatch(
+        <burn::backend::Dispatch as LossOps>::image_loss_foreground_forward(
+            pred.into_dispatch(),
+            gt_packed.into_dispatch(),
+            foreground.into_dispatch(),
+            valid_count,
+            cfg,
+            true,
+        ),
+    )
 }
 
 impl<B: Backend + LossOps, C: CheckpointStrategy> LossOps for Autodiff<B, C> {
@@ -1199,6 +1421,7 @@ impl<B: Backend + LossOps, C: CheckpointStrategy> LossOps for Autodiff<B, C> {
                 ImageLossState {
                     pred: pred_p,
                     gt_packed,
+                    foreground: None,
                     cfg,
                 },
                 partials,
@@ -1216,6 +1439,71 @@ impl<B: Backend + LossOps, C: CheckpointStrategy> LossOps for Autodiff<B, C> {
         <Self as AutodiffBackend>::from_inner(<B as LossOps>::image_loss_backward(
             pred.into_primitive(),
             gt_packed,
+            dl_dpartials.into_primitive(),
+            cfg,
+        ))
+    }
+
+    fn image_loss_foreground_forward(
+        pred: FloatTensor<Self>,
+        gt_packed: IntTensor<Self>,
+        foreground: IntTensor<Self>,
+        valid_count: usize,
+        cfg: ImageLossConfig,
+        reduce: bool,
+    ) -> FloatTensor<Self> {
+        if !reduce {
+            return <Self as AutodiffBackend>::from_inner(
+                <B as LossOps>::image_loss_foreground_forward(
+                    pred.into_primitive(),
+                    gt_packed,
+                    foreground,
+                    valid_count,
+                    cfg,
+                    false,
+                ),
+            );
+        }
+        let prep = ImageLossBackward
+            .prepare::<NoCheckpointing>([pred.node()])
+            .compute_bound()
+            .stateful();
+        let pred_p = pred.into_primitive();
+        let partials = B::image_loss_foreground_forward(
+            pred_p.clone(),
+            gt_packed.clone(),
+            foreground.clone(),
+            valid_count,
+            cfg,
+            true,
+        );
+        match prep {
+            OpsKind::Tracked(prep) => prep.finish(
+                ImageLossState {
+                    pred: pred_p,
+                    gt_packed,
+                    foreground: Some((foreground, valid_count)),
+                    cfg,
+                },
+                partials,
+            ),
+            OpsKind::UnTracked(prep) => prep.finish(partials),
+        }
+    }
+
+    fn image_loss_foreground_backward(
+        pred: FloatTensor<Self>,
+        gt_packed: IntTensor<Self>,
+        foreground: IntTensor<Self>,
+        valid_count: usize,
+        dl_dpartials: FloatTensor<Self>,
+        cfg: ImageLossConfig,
+    ) -> FloatTensor<Self> {
+        <Self as AutodiffBackend>::from_inner(B::image_loss_foreground_backward(
+            pred.into_primitive(),
+            gt_packed,
+            foreground,
+            valid_count,
             dl_dpartials.into_primitive(),
             cfg,
         ))
@@ -1244,6 +1532,28 @@ pub fn image_loss_eval(
         false,
     );
     Tensor::<3>::from_dispatch(map)
+}
+
+/// Forward-only strict map. Ignored pixels are zero; for SSIM-only eval
+/// (`l1_weight=0, ssim_weight=1`), unavailable windows are also zero. The
+/// caller divides by the appropriate valid pixel/window count, not H*W.
+pub fn image_loss_foreground_eval(
+    pred: Tensor<3>,
+    gt_packed: Tensor<2, Int>,
+    foreground: Tensor<2, Int>,
+    valid_count: usize,
+    cfg: ImageLossConfig,
+) -> Tensor<3> {
+    Tensor::from_dispatch(
+        <burn::backend::Dispatch as LossOps>::image_loss_foreground_forward(
+            pred.into_dispatch(),
+            gt_packed.into_dispatch(),
+            foreground.into_dispatch(),
+            valid_count,
+            cfg,
+            false,
+        ),
+    )
 }
 
 /// Smallest MSE PSNR distinguishes: identical images report 100 dB instead

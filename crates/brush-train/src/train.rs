@@ -11,7 +11,7 @@ use crate::{
     stats::RefineRecord,
 };
 use brush_dataset::scene::SceneBatch;
-use brush_loss::{ImageLossConfig, image_loss};
+use brush_loss::{ImageLossConfig, image_loss, image_loss_foreground};
 use brush_render::bwd::render_splats_with_pass;
 use brush_render::gaussian_splats::Splats;
 use brush_render::{AlphaMode, bounding_box::BoundingBox, sh::sh_coeffs_for_degree};
@@ -245,6 +245,16 @@ impl SplatTrainer {
         // `unwrap_wgpu_int`, expects a clean Wgpu tensor).
         let gt_packed: Tensor<2, Int> =
             Tensor::from_data(batch.img_packed, &device.clone().inner());
+        let foreground = batch.foreground.map(|foreground| {
+            (
+                Tensor::<2, Int>::from_data(foreground.codes, &device.clone().inner()),
+                foreground.valid_count,
+            )
+        });
+        assert!(
+            foreground.is_none() || self.config.lpips_loss_weight <= 0.0,
+            "LPIPS is not supported with strict foreground validity"
+        );
         let img_size = glam::uvec2(img_w as u32, img_h as u32);
         let base = &self.config.background_color;
         let base_bg = glam::Vec3::new(base[0], base[1], base[2]);
@@ -325,18 +335,30 @@ impl SplatTrainer {
                     0.0
                 },
             };
+            let rgb_loss = if let Some((codes, valid_count)) = &foreground {
+                image_loss_foreground(
+                    pred_image.clone(),
+                    gt_packed.clone(),
+                    codes.clone(),
+                    *valid_count,
+                    cfg,
+                )
+            } else {
+                image_loss(pred_image.clone(), gt_packed.clone(), cfg)
+            };
             // The kernel takes the RGBA image as rendered.
             // `loss` is only reassigned by the LPIPS path below, which is
             // compiled out on wasm — so `mut` is unused there.
             #[cfg_attr(target_family = "wasm", allow(unused_mut))]
             let mut loss = geometry
                 .add_losses(
-                    image_loss(pred_image.clone(), gt_packed.clone(), cfg),
+                    rgb_loss,
                     &splats,
                     &camera,
                     img_size,
                     geometry_image,
                     batch.geometry,
+                    foreground.as_ref(),
                 )
                 .await;
 
@@ -928,4 +950,136 @@ fn sample_background_color<R: rand::Rng + ?Sized>(
         rng.random_range(-strength..strength),
     );
     (base + noise).clamp(glam::Vec3::ZERO, glam::Vec3::ONE)
+}
+
+#[cfg(test)]
+mod foreground_tests {
+    use super::*;
+    use brush_dataset::foreground::ForegroundValidity;
+    use brush_render::{camera::Camera, gaussian_splats::SplatRenderMode};
+    use glam::{Quat, Vec3};
+
+    #[tokio::test]
+    async fn strict_foreground_training_step_is_invariant_to_ignored_source_values() {
+        let device = Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+        let splats = Splats::from_raw(
+            vec![-0.25, 0.05, 1.8, 0.3, 0.1, 2.2, 0.04, -0.2, 1.6],
+            [1., 0., 0., 0.].repeat(3),
+            vec![-1.5; 9],
+            vec![0.1; 9],
+            vec![0.; 3],
+            SplatRenderMode::Default,
+            &device,
+        );
+        let bounds = BoundingBox::from_min_max(Vec3::new(-1., -1., 1.), Vec3::new(1., 1., 3.));
+        let cfg = TrainConfig {
+            total_train_iters: 1,
+            match_alpha_weight: 0.7,
+            ssim_weight: 0.2,
+            ..TrainConfig::default()
+        };
+        let (h, w) = (24, 32);
+        let codes: Vec<i32> = (0..h * w)
+            .map(|i| match i % w {
+                0..=3 => 0,
+                4..=8 => 1,
+                _ => 3,
+            })
+            .collect();
+        let batch = |has_alpha: bool, ignored: u8| {
+            let pixels = codes
+                .iter()
+                .enumerate()
+                .map(|(i, &code)| {
+                    let alpha = if has_alpha {
+                        if code == 0 {
+                            ignored
+                        } else {
+                            ((i % w) * 7) as u8
+                        }
+                    } else {
+                        255
+                    };
+                    let rgb = if code == 0 {
+                        [ignored, 255 - ignored, ignored]
+                    } else {
+                        [alpha / 3, alpha / 2, alpha / 4]
+                    };
+                    i32::from_le_bytes([rgb[0], rgb[1], rgb[2], alpha])
+                })
+                .collect();
+            SceneBatch {
+                img_packed: TensorData::new(pixels, [h, w]),
+                foreground: Some(ForegroundValidity {
+                    codes: TensorData::new(codes.clone(), [h, w]),
+                    valid_count: h * (w - 4),
+                    ssim_count: h * (w - 9),
+                }),
+                geometry: Default::default(),
+                has_alpha,
+                alpha_mode: AlphaMode::Transparent,
+                camera: Camera::new(
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    1.,
+                    1.,
+                    glam::vec2(0.5, 0.5),
+                    Default::default(),
+                ),
+            }
+        };
+        async fn run(
+            trainer: &mut SplatTrainer,
+            batch: SceneBatch,
+            splats: Splats,
+        ) -> (f32, Vec<f32>, Vec<f32>, Vec<f32>) {
+            let (model, stats) = trainer.step(batch, splats).await;
+            let loss = stats.loss.into_scalar_async::<f32>().await.unwrap();
+            let transforms = model
+                .transforms
+                .val()
+                .into_data_async()
+                .await
+                .unwrap()
+                .try_into_vec::<f32>()
+                .unwrap();
+            let opacity = model
+                .raw_opacities
+                .val()
+                .into_data_async()
+                .await
+                .unwrap()
+                .try_into_vec::<f32>()
+                .unwrap();
+            let sh = model
+                .sh_coeffs
+                .val()
+                .into_data_async()
+                .await
+                .unwrap()
+                .try_into_vec::<f32>()
+                .unwrap();
+            (loss, transforms, opacity, sh)
+        }
+        for has_alpha in [false, true] {
+            let mut a = SplatTrainer::new_seeded(&cfg, &device, bounds, 73);
+            let mut b = SplatTrainer::new_seeded(&cfg, &device, bounds, 73);
+            let a = run(&mut a, batch(has_alpha, 0), splats.clone()).await;
+            let b = run(&mut b, batch(has_alpha, 255), splats.clone()).await;
+            assert!(
+                a.0.is_finite() && (a.0 - b.0).abs() < 1e-6,
+                "strict step loss depends on ignored RGB/alpha: {} vs {}",
+                a.0,
+                b.0
+            );
+            for (aa, bb) in [(&a.1, &b.1), (&a.2, &b.2), (&a.3, &b.3)] {
+                for (&left, &right) in aa.iter().zip(bb) {
+                    assert!(
+                        left.is_finite() && (left - right).abs() < 1e-5,
+                        "strict optimizer update depends on ignored pixels: {left} vs {right}"
+                    );
+                }
+            }
+        }
+    }
 }

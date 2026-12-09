@@ -201,6 +201,10 @@ fn find_image_by_name<'a>(vfs: &'a BrushVfs, name: &str) -> Option<&'a Path> {
                 && !["normals", "depths", "free-space"]
                     .iter()
                     .any(|dir| p.starts_with(dir))
+                && !p
+                    .iter()
+                    .next()
+                    .is_some_and(|dir| dir.eq_ignore_ascii_case("foreground_masks"))
         })
         .min()
 }
@@ -233,13 +237,32 @@ fn split_eval_every(
 }
 
 fn find_mask_path<'a>(vfs: &'a BrushVfs, path: &'a Path) -> Option<&'a Path> {
+    find_mask_in(vfs.iter_files(), path)
+}
+
+// Strict COLMAP loading can prefilter legacy mask candidates once, while
+// keeping exactly the existing filename, path and alpha interpretation.
+fn find_mask_in<'a>(
+    mut candidates: impl Iterator<Item = &'a Path>,
+    path: &Path,
+) -> Option<&'a Path> {
     let search_name = path.file_name().expect("File must have a name");
     let search_stem = path.file_stem().expect("File must have a name");
     let mut search_mask = search_stem.to_owned();
     search_mask.push(".mask");
     let search_mask = &search_mask;
 
-    vfs.iter_files().find(|candidate| {
+    candidates.find(|candidate| {
+        // A foreground sidecar may itself have a nested directory called
+        // "masks" (the registered image's relative name). It is never a
+        // legacy alpha-replacement mask, even when strict mode is off.
+        if candidate
+            .iter()
+            .next()
+            .is_some_and(|dir| dir.eq_ignore_ascii_case("foreground_masks"))
+        {
+            return false;
+        }
         // For the target, we don't care about its actual extension. Lets see if either the name or stem matches.
         let Some(stem) = candidate.file_stem() else {
             return false;
@@ -318,6 +341,13 @@ mod tests {
             find_mask_path(&vfs, Path::new("images/img.jpeg")),
             Some(Path::new("masks/img.png"))
         );
+    }
+
+    #[wasm_bindgen_test(unsupported = test)]
+    fn independent_foreground_is_never_a_legacy_alpha_mask() {
+        let vfs =
+            BrushVfs::create_test_vfs(vec![PathBuf::from("foreground_masks/masks/view.png.png")]);
+        assert!(find_mask_path(&vfs, Path::new("images/masks/view.png")).is_none());
     }
 
     #[wasm_bindgen_test(unsupported = test)]

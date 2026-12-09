@@ -206,4 +206,35 @@ mod tests {
         assert_eq!(parsed.load_config.max_frames, Some(10));
         assert_eq!(parsed.process_config.seed, 123);
     }
+
+    #[wasm_bindgen_test(unsupported = test)]
+    fn strict_foreground_flag_is_opt_in_and_survives_config_merge() {
+        let default = TrainStreamConfig::default();
+        assert!(!default.load_config.foreground_masks);
+        assert!(
+            !config_to_args(&default)
+                .iter()
+                .any(|a| a.contains("foreground-masks"))
+        );
+        let strict = TrainStreamConfig::try_parse_from(["brush", "--foreground-masks"]).unwrap();
+        assert!(strict.load_config.foreground_masks);
+        assert!(config_to_args(&strict).contains(&"--foreground-masks".to_owned()));
+        assert!(
+            merge_configs(&default, &strict)
+                .load_config
+                .foreground_masks
+        );
+        assert!(
+            merge_configs(&strict, &default)
+                .load_config
+                .foreground_masks
+        );
+        let mut historical = serde_json::to_value(default).unwrap();
+        historical
+            .as_object_mut()
+            .unwrap()
+            .remove("foreground-masks");
+        let old: TrainStreamConfig = serde_json::from_value(historical).unwrap();
+        assert!(!old.load_config.foreground_masks);
+    }
 }
