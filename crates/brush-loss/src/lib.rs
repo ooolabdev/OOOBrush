@@ -1356,7 +1356,7 @@ pub fn image_loss_partials(
     Tensor::<2>::from_dispatch(partials)
 }
 
-/// Strict foreground image loss. `foreground` is [H,W] of codes 0 (ignore),
+/// Strict foreground image loss. `foreground` is `[H,W]` of codes 0 (ignore),
 /// 1 (valid L1/alpha), or 3 (also valid SSIM window). Counts are computed
 /// during CPU image loading; no GPU reduction/readback is needed for them.
 /// Both RGB and real alpha are averaged over the valid pixels only.
