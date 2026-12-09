@@ -962,10 +962,23 @@ mod foreground_tests {
     #[tokio::test]
     async fn strict_foreground_training_step_is_invariant_to_ignored_source_values() {
         let device = Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+        // Make rotation observable: isotropic splats have exactly zero analytic
+        // rotation gradient, so Adam can amplify backend rounding near zero.
+        let rotations = [
+            (0.33, -0.41, 0.27),
+            (-0.37, 0.25, 0.43),
+            (0.46, 0.31, -0.53),
+        ]
+        .into_iter()
+        .flat_map(|(x, y, z)| {
+            let q = Quat::from_euler(glam::EulerRot::XYZ, x, y, z).normalize();
+            [q.w, q.x, q.y, q.z]
+        })
+        .collect();
         let splats = Splats::from_raw(
             vec![-0.25, 0.05, 1.8, 0.3, 0.1, 2.2, 0.04, -0.2, 1.6],
-            [1., 0., 0., 0.].repeat(3),
-            vec![-1.5; 9],
+            rotations,
+            vec![-1.15, -1.8, -2.35, -1.75, -1.25, -2.05, -2.15, -1.4, -1.65],
             vec![0.1; 9],
             vec![0.; 3],
             SplatRenderMode::Default,
@@ -976,6 +989,9 @@ mod foreground_tests {
             total_train_iters: 1,
             match_alpha_weight: 0.7,
             ssim_weight: 0.2,
+            // The test compares independent optimizer steps, not random jitter
+            // from the shared backend RNG. Production defaults stay unchanged.
+            mean_noise_weight: 0.0,
             ..TrainConfig::default()
         };
         let (h, w) = (24, 32);
@@ -991,11 +1007,12 @@ mod foreground_tests {
                 .iter()
                 .enumerate()
                 .map(|(i, &code)| {
+                    let (x, y) = (i % w, i / w);
                     let alpha = if has_alpha {
                         if code == 0 {
                             ignored
                         } else {
-                            ((i % w) * 7) as u8
+                            (32 + (5 * x + 9 * y + 3 * x * y) % 191) as u8
                         }
                     } else {
                         255
@@ -1003,7 +1020,13 @@ mod foreground_tests {
                     let rgb = if code == 0 {
                         [ignored, 255 - ignored, ignored]
                     } else {
-                        [alpha / 3, alpha / 2, alpha / 4]
+                        // An asymmetric texture in both image dimensions avoids
+                        // otherwise unobservable gradient directions.
+                        [
+                            (32 + (11 * x + 7 * y + 3 * x * y) % 177) as u8,
+                            (20 + (3 * x + 13 * y + 5 * x * y) % 197) as u8,
+                            (36 + (17 * x + 2 * y + x * y) % 181) as u8,
+                        ]
                     };
                     i32::from_le_bytes([rgb[0], rgb[1], rgb[2], alpha])
                 })
@@ -1028,11 +1051,8 @@ mod foreground_tests {
                 ),
             }
         };
-        async fn run(
-            trainer: &mut SplatTrainer,
-            batch: SceneBatch,
-            splats: Splats,
-        ) -> (f32, Vec<f32>, Vec<f32>, Vec<f32>) {
+        type StepOutput = (f32, Vec<f32>, Vec<f32>, Vec<f32>);
+        async fn run(trainer: &mut SplatTrainer, batch: SceneBatch, splats: Splats) -> StepOutput {
             let (model, stats) = trainer.step(batch, splats).await;
             let loss = stats.loss.into_scalar_async::<f32>().await.unwrap();
             let transforms = model
@@ -1061,25 +1081,36 @@ mod foreground_tests {
                 .unwrap();
             (loss, transforms, opacity, sh)
         }
-        for has_alpha in [false, true] {
-            let mut a = SplatTrainer::new_seeded(&cfg, &device, bounds, 73);
-            let mut b = SplatTrainer::new_seeded(&cfg, &device, bounds, 73);
-            let a = run(&mut a, batch(has_alpha, 0), splats.clone()).await;
-            let b = run(&mut b, batch(has_alpha, 255), splats.clone()).await;
+        fn assert_equivalent(has_alpha: bool, comparison: &str, a: &StepOutput, b: &StepOutput) {
             assert!(
-                a.0.is_finite() && (a.0 - b.0).abs() < 1e-6,
-                "strict step loss depends on ignored RGB/alpha: {} vs {}",
+                a.0.is_finite() && b.0.is_finite() && (a.0 - b.0).abs() < 1e-6,
+                "strict step loss differs: has_alpha={has_alpha} comparison={comparison}: {} vs {}",
                 a.0,
                 b.0
             );
-            for (aa, bb) in [(&a.1, &b.1), (&a.2, &b.2), (&a.3, &b.3)] {
-                for (&left, &right) in aa.iter().zip(bb) {
+            for (group, aa, bb) in [
+                ("transforms", &a.1, &b.1),
+                ("raw_opacities", &a.2, &b.2),
+                ("sh_coeffs", &a.3, &b.3),
+            ] {
+                assert_eq!(aa.len(), bb.len(), "group={group} parameter count");
+                for (index, (&left, &right)) in aa.iter().zip(bb).enumerate() {
                     assert!(
-                        left.is_finite() && (left - right).abs() < 1e-5,
-                        "strict optimizer update depends on ignored pixels: {left} vs {right}"
+                        left.is_finite() && right.is_finite() && (left - right).abs() < 1e-5,
+                        "strict optimizer update differs: has_alpha={has_alpha} comparison={comparison} group={group} index={index}: {left} vs {right}"
                     );
                 }
             }
+        }
+        for has_alpha in [false, true] {
+            let mut a = SplatTrainer::new_seeded(&cfg, &device, bounds, 73);
+            let mut repeat = SplatTrainer::new_seeded(&cfg, &device, bounds, 73);
+            let mut b = SplatTrainer::new_seeded(&cfg, &device, bounds, 73);
+            let a = run(&mut a, batch(has_alpha, 0), splats.clone()).await;
+            let repeat = run(&mut repeat, batch(has_alpha, 0), splats.clone()).await;
+            assert_equivalent(has_alpha, "same ignored source", &a, &repeat);
+            let b = run(&mut b, batch(has_alpha, 255), splats.clone()).await;
+            assert_equivalent(has_alpha, "changed ignored source", &a, &b);
         }
     }
 }
