@@ -174,6 +174,9 @@ async fn consume_messages(
     sp: MultiProgress,
 ) -> anyhow::Result<()> {
     log::info!("Compute backend: {:?}", process.device);
+    // This consumer only displays messages. Release its preview subscription
+    // before training so the publisher need not keep the previous model alive.
+    drop(process.splat_view);
     // Pump the trainer stream from a dedicated Actor thread; the
     // indicatif UI loop below consumes its output on the main task.
     let (tx, mut messages) = mpsc::unbounded_channel();

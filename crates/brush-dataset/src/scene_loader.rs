@@ -73,12 +73,15 @@ impl SceneLoader {
         // Fan out only as many loaders as we have real parallelism.
         // Wasm shares one JS event loop, so extra actors just add
         // contention without overlapping I/O.
-        let n_actors = if cfg!(target_family = "wasm") {
+        // For matched GPU benchmarks, one producer replays the same seeded
+        // view order independently of I/O timings and native thread count.
+        let replay = std::env::var("BRUSH_VRAM_SERIAL_LOADER").as_deref() == Ok("1");
+        let n_actors = if replay || cfg!(target_family = "wasm") {
             1
         } else {
             std::thread::available_parallelism().map_or(8, |p| p.get())
         };
-        const TASKS_PER_ACTOR: usize = 2;
+        let tasks_per_actor = if replay { 1 } else { 2 };
 
         let views = scene.views.clone();
         // Strict JPEGs need a complete native decode (rather than scaled
@@ -97,7 +100,7 @@ impl SceneLoader {
         let actors: Vec<Actor> = (0..n_actors)
             .map(|i| {
                 let actor = Actor::new(&format!("dataloader-{i}"));
-                for _ in 0..TASKS_PER_ACTOR {
+                for _ in 0..tasks_per_actor {
                     let views = views.clone();
                     let cache = cache.clone();
                     let tx = tx.clone();
