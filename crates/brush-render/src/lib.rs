@@ -18,6 +18,7 @@ mod fusion;
 #[doc(hidden)]
 pub mod kernels;
 pub mod packed_sh;
+pub mod refine_mask;
 pub mod render_aux;
 pub mod shaders;
 

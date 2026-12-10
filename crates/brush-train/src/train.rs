@@ -599,6 +599,14 @@ impl SplatTrainer {
         mut report: impl FnMut(u32, Option<u32>),
     ) -> (Splats, RefineStats) {
         let progress = iter as f32 / self.config.total_train_iters.max(1) as f32;
+        let compact = self.config.compact_sh_gradients || self.config.sh_storage.use_compact();
+        if compact {
+            // A high-visibility backward can leave several GiB of idle sort
+            // and gradient pages. Refinement needs different allocation sizes.
+            let device = splats.device();
+            device.memory_cleanup();
+            crate::vram_profile::event(&device, iter + 1, "refine-cleanup", splats.num_splats());
+        }
         // Refine manipulates the canonical (un-floored) params, so bake the
         // current 3D-filter floor into them first — split/clone/prune then see
         // the splat's true scales with no double-apply. A freshly recomputed
@@ -646,10 +654,15 @@ impl SplatTrainer {
         fn row_non_finite(t: &Tensor<2>) -> Tensor<1, Bool> {
             t.clone().is_finite().bool_not().any_dim(1).squeeze_dim(1)
         }
-        let transforms_bad = row_non_finite(&splats.transforms.val());
-        let sh_bad = row_non_finite(&splats.sh_coeffs.val().flatten(1, 2));
-        let opac_bad = row_non_finite(&splats.raw_opacities.val().unsqueeze_dim(1));
-        let non_finite_mask = transforms_bad.bool_or(sh_bad).bool_or(opac_bad);
+        let non_finite_mask =
+            if self.config.compact_sh_gradients || self.config.sh_storage.use_compact() {
+                brush_render::refine_mask::non_finite_rows(&splats)
+            } else {
+                let transforms_bad = row_non_finite(&splats.transforms.val());
+                let sh_bad = row_non_finite(&splats.sh_coeffs.val().flatten(1, 2));
+                let opac_bad = row_non_finite(&splats.raw_opacities.val().unsqueeze_dim(1));
+                transforms_bad.bool_or(sh_bad).bool_or(opac_bad)
+            };
         let num_pruned_non_finite = non_finite_mask
             .clone()
             .int()
@@ -664,7 +677,8 @@ impl SplatTrainer {
             .bool_or(non_finite_mask);
 
         let (mut splats, refiner, pruned_count) =
-            prune_points(splats, &mut optim, refiner, prune_mask).await;
+            prune_points(splats, &mut optim, refiner, prune_mask, compact).await;
+        crate::vram_profile::event(&device, iter + 1, "after-prune", splats.num_splats());
         if pruned_count > 0 {
             report(splats.num_splats(), None);
         }
@@ -691,7 +705,19 @@ impl SplatTrainer {
         // shrink the children down to `split_at_screen_size` on screen — see
         // `refine_splats`. Capped by the remaining `max_splats` budget.
         let pre_oversized = split_inds.len();
-        if self.config.split_at_screen_size > 0.0 {
+        let room_after_replacements = self
+            .config
+            .max_splats
+            .saturating_sub(splats.num_splats().saturating_add(split_inds.len() as u32));
+        if self.config.split_at_screen_size > 0.0 && room_after_replacements > 0 && compact {
+            collect_oversized_rows(
+                &refiner,
+                self.config.split_at_screen_size,
+                &mut split_inds,
+                room_after_replacements as usize,
+            )
+            .await;
+        } else if self.config.split_at_screen_size > 0.0 && room_after_replacements > 0 {
             let oversized = refiner.above_screen_size(self.config.split_at_screen_size);
             let oversized_inds = oversized.argwhere_async().await;
             if oversized_inds.dims()[0] > 0 {
@@ -702,10 +728,7 @@ impl SplatTrainer {
                     .expect("Failed to get oversized indices")
                     .try_into_vec::<i32>()
                     .expect("Failed to read oversized indices");
-                let mut budget = self
-                    .config
-                    .max_splats
-                    .saturating_sub(splats.num_splats() + split_inds.len() as u32);
+                let mut budget = room_after_replacements;
                 for ind in oversized_inds {
                     if budget == 0 {
                         break;
@@ -719,7 +742,14 @@ impl SplatTrainer {
         let num_split_oversized = (split_inds.len() - pre_oversized) as u32;
 
         let pre_high_grad = split_inds.len();
-        if iter >= self.config.growth_start_iter && iter < self.config.growth_stop_iter {
+        let headroom = self
+            .config
+            .max_splats
+            .saturating_sub(splats.num_splats().saturating_add(split_inds.len() as u32));
+        if headroom > 0
+            && iter >= self.config.growth_start_iter
+            && iter < self.config.growth_stop_iter
+        {
             let above_threshold = refiner.above_threshold(self.config.growth_grad_threshold);
 
             let threshold_count = above_threshold
@@ -738,8 +768,6 @@ impl SplatTrainer {
             // Saturating — cur_splats can exceed max_splats if the scene
             // was loaded above cap, and the u32 underflow would request
             // ~4B new splats.
-            let cur_splats = splats.num_splats() + split_inds.len() as u32;
-            let headroom = self.config.max_splats.saturating_sub(cur_splats);
             let grow_count = sample_high_grad.min(headroom);
 
             // If still growing, sample from indices which are over the threshold.
@@ -766,6 +794,7 @@ impl SplatTrainer {
             report(current, Some(current + refine_count as u32));
         }
         splats = self.refine_splats(&device, optim, splats, split_inds, screen_sizes, iter);
+        crate::vram_profile::event(&device, iter + 1, "after-split", splats.num_splats());
         if refine_count > 0 {
             report(splats.num_splats(), None);
         }
@@ -961,6 +990,66 @@ fn map_splats_and_opt(
     splats
 }
 
+fn collect_mask_hits(
+    selected: &mut HashSet<i32>,
+    flags: &TensorData,
+    offset: usize,
+    target: usize,
+) {
+    for (i, hit) in flags.iter::<bool>().enumerate() {
+        if selected.len() == target {
+            break;
+        }
+        if hit {
+            selected.insert((offset + i) as i32);
+        }
+    }
+}
+
+async fn collect_oversized_rows(
+    record: &RefineRecord,
+    threshold: f32,
+    selected: &mut HashSet<i32>,
+    budget: usize,
+) {
+    // The original argwhere returns row indices in ascending order. Stop as
+    // soon as that same prefix fills the budget, including preselected rows.
+    const ROWS: usize = 256 * 1024;
+    let n = record.max_screen_size.dims()[0];
+    let target = selected.len() + budget;
+    for start in (0..n).step_by(ROWS) {
+        if selected.len() == target {
+            break;
+        }
+        let end = (start + ROWS).min(n);
+        let size = record.max_screen_size.clone().slice(s![start..end]);
+        let vis = record.vis_weight.clone().slice(s![start..end]);
+        let flags = size.greater_elem(threshold).bool_and(vis.greater_elem(0.0));
+        let data = flags
+            .into_data_async()
+            .await
+            .expect("Failed to read oversized mask");
+        collect_mask_hits(selected, &data, start, target);
+    }
+}
+
+/// None means no topology change. Only allocate the keep indices when a row
+/// actually gets pruned; GPU argwhere on WGPU otherwise round-trips all N
+/// kept row indices via the generic Burn host fallback.
+fn compact_keep_indices(mask: &TensorData, n: usize) -> Option<Vec<i32>> {
+    let removed = mask.iter::<bool>().filter(|prune| *prune).count();
+    if removed == 0 {
+        return None;
+    }
+    let mut keep = Vec::with_capacity(n - removed);
+    keep.extend(
+        mask.iter::<bool>()
+            .enumerate()
+            .filter_map(|(i, prune)| (!prune).then_some(i as i32)),
+    );
+    Some(keep)
+}
+
 // Prunes points based on the given mask.
 //
 // Args:
@@ -970,6 +1059,7 @@ async fn prune_points(
     optim: &mut SplatOptim,
     mut refiner: RefineRecord,
     prune: Tensor<1, Bool>,
+    compact: bool,
 ) -> (Splats, RefineRecord, u32) {
     assert_eq!(
         prune.dims()[0] as u32,
@@ -977,12 +1067,28 @@ async fn prune_points(
         "Prune mask must have same number of elements as splats"
     );
 
-    let prune_count = prune.dims()[0];
-    if prune_count == 0 {
+    let n = prune.dims()[0];
+    if n == 0 {
         return (splats, refiner, 0);
     }
 
-    let valid_inds = prune.bool_not().argwhere_async().await;
+    let valid_inds: Tensor<1, Int> = if compact {
+        let mask = prune
+            .into_data_async()
+            .await
+            .expect("Failed to read prune mask");
+        let Some(keep) = compact_keep_indices(&mask, n) else {
+            return (splats, refiner, 0);
+        };
+        if keep.is_empty() {
+            log::warn!("Trying to create empty splat!");
+            return (splats, refiner, 0);
+        }
+        let len = keep.len();
+        Tensor::from_data(TensorData::new(keep, [len]), &splats.device())
+    } else {
+        prune.bool_not().argwhere_async().await.squeeze_dim(1)
+    };
 
     if valid_inds.dims()[0] == 0 {
         log::warn!("Trying to create empty splat!");
@@ -992,7 +1098,6 @@ async fn prune_points(
     let start_splats = splats.num_splats();
     let new_points = valid_inds.dims()[0] as u32;
     if new_points < start_splats {
-        let valid_inds = valid_inds.squeeze_dim(1);
         let inner_valid_inds = valid_inds.clone().without_autodiff();
         splats = map_splats_and_opt(
             splats,
@@ -1007,6 +1112,35 @@ async fn prune_points(
         refiner = refiner.keep(inner_valid_inds);
     }
     (splats, refiner, start_splats - new_points)
+}
+
+#[cfg(test)]
+mod refine_selection_tests {
+    use super::*;
+
+    #[test]
+    fn compact_prune_keeps_order_and_skips_identity_indices() {
+        let keep = |mask: [bool; 4]| compact_keep_indices(&TensorData::from(mask), mask.len());
+        assert_eq!(keep([false; 4]), None);
+        assert_eq!(keep([true; 4]), Some(vec![]));
+        assert_eq!(keep([true, false, true, false]), Some(vec![1, 3]));
+    }
+
+    #[test]
+    fn oversized_rows_fill_budget_in_order_across_chunks_with_duplicates() {
+        let mut selected = HashSet::new();
+        selected.insert(1);
+        selected.insert(3);
+        collect_mask_hits(&mut selected, &TensorData::from([false, true, true]), 0, 4);
+        collect_mask_hits(
+            &mut selected,
+            &TensorData::from([true, false, true, true]),
+            3,
+            4,
+        );
+        collect_mask_hits(&mut selected, &TensorData::from([true]), 7, 4);
+        assert_eq!(selected, [1, 2, 3, 5].into_iter().collect());
+    }
 }
 
 /// Sample a background color: base + uniform noise in [-strength, +strength], clamped to [0, 1].
