@@ -534,6 +534,77 @@ async fn render_is_deterministic_on_large_splats() {
     );
 }
 
+#[wasm_bindgen_test(unsupported = tokio::test)]
+async fn banded_sort_preserves_geometry_render_and_gradients() {
+    use crate::{
+        bwd::render_splats_with_pass, gaussian_splats::RasterPass, tile_sort::TEST_BUDGET,
+    };
+    use burn::module::Module;
+    let device = brush_cube::test_helpers::test_device().await.into();
+    let cam = Camera::new(
+        Vec3::new(0.0, 0.0, -5.0),
+        glam::Quat::IDENTITY,
+        0.7,
+        0.7,
+        glam::vec2(0.5, 0.5),
+        CameraModel::Pinhole,
+    );
+    let scene = rng_scene(73, 1.0, (-1.5, 0.3), (-2.0, 1.0), 0xBADA55);
+    let render_step = |budget| {
+        TEST_BUDGET.scope((budget, std::cell::Cell::new(false)), async {
+            let splats = scene_to_splats(&scene, &device).with_sh_degree(3).train();
+            let out = render_splats_with_pass(
+                splats.clone(),
+                &cam,
+                glam::uvec2(79, 63),
+                Vec3::ZERO,
+                RasterPass::BackwardDepthNormal,
+            )
+            .await;
+            assert!(out.num_intersections > 45);
+            TEST_BUDGET.with(|(limit, used)| assert_eq!(used.get(), *limit > 0));
+            let mut grads = out.img.clone().mean().backward();
+            let img = read_finite(out.img.inner()).await;
+            let gradients = [
+                splats
+                    .transforms
+                    .val()
+                    .grad_remove(&mut grads)
+                    .unwrap()
+                    .flatten::<1>(0, 1),
+                splats
+                    .sh_coeffs
+                    .val()
+                    .grad_remove(&mut grads)
+                    .unwrap()
+                    .flatten::<1>(0, 2),
+                splats.raw_opacities.val().grad_remove(&mut grads).unwrap(),
+            ];
+            let mut values = Vec::<f32>::new();
+            for grad in gradients {
+                values.extend(
+                    grad.into_data_async()
+                        .await
+                        .unwrap()
+                        .try_into_vec::<f32>()
+                        .unwrap(),
+                );
+            }
+            (img, values)
+        })
+    };
+    let (reference_image, reference_grad) = render_step(0).await;
+    let (image, gradients) = render_step(brush_sort::radix_workspace_bytes(45)).await;
+    assert_eq!(image, reference_image);
+    assert!(
+        gradients
+            .iter()
+            .chain(&reference_grad)
+            .all(|v| v.is_finite())
+    );
+    assert!(max_abs_diff(&gradients, &reference_grad) < 1e-5);
+}
+
 // Appending culled splats (off-screen / behind camera / near-zero opacity)
 // must leave the render bit-identical.
 #[wasm_bindgen_test(unsupported = tokio::test)]

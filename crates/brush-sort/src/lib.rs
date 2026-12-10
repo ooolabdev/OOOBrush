@@ -11,6 +11,20 @@ use burn_wgpu::CubeTensor;
 
 use kernels::{BIN_COUNT, BLOCK_SIZE, WG};
 
+/// Logical bytes requested for a stable u32 key/payload sort, including both
+/// input and output arrays, the histogram, the scan scratch and its scalar.
+/// Excludes allocator padding, cached pages and buffers owned by the caller.
+pub fn radix_workspace_bytes(pairs: u32) -> u64 {
+    let blocks = u64::from(pairs.div_ceil(BLOCK_SIZE));
+    let block = u64::from(BLOCK_SIZE);
+    let counts = blocks * u64::from(BIN_COUNT);
+    let reduced = (blocks.div_ceil(block) * u64::from(BIN_COUNT))
+        .div_ceil(block)
+        .max(1)
+        * block;
+    (4 * u64::from(pairs) + counts + reduced + 1) * 4
+}
+
 /// Perform a radix argsort on the input keys and values.
 pub fn radix_argsort(
     input_keys: CubeTensor,

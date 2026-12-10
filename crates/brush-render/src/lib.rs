@@ -31,6 +31,7 @@ pub mod gaussian_splats;
 #[doc(hidden)]
 pub mod get_tile_offset;
 pub mod render;
+mod tile_sort;
 pub mod validation;
 
 macro_rules! backend_kind {

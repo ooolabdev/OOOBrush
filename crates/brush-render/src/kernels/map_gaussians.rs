@@ -20,6 +20,7 @@ pub fn map_gaussians_to_intersect_kernel(
     tile_bw: u32,
     tile_bh: u32,
     num_visible: u32,
+    #[comptime] write_payload: bool,
 ) {
     let compact_gid = ABSOLUTE_POS as u32;
     if compact_gid >= num_visible {
@@ -65,7 +66,9 @@ pub fn map_gaussians_to_intersect_kernel(
             let tile_id = tx + ty * tile_bw;
             let isect_id = base_isect_id + num_tiles_hit;
             tile_id_from_isect[isect_id as usize] = tile_id;
-            compact_gid_from_isect[isect_id as usize] = compact_gid;
+            if write_payload {
+                compact_gid_from_isect[isect_id as usize] = compact_gid;
+            }
             num_tiles_hit += 1u32;
         }
     }
@@ -75,6 +78,8 @@ pub fn map_gaussians_to_intersect_kernel(
     for pad_idx in num_tiles_hit..pf_count {
         let isect_id = base_isect_id + pad_idx;
         tile_id_from_isect[isect_id as usize] = sentinel_tile_id;
-        compact_gid_from_isect[isect_id as usize] = compact_gid;
+        if write_payload {
+            compact_gid_from_isect[isect_id as usize] = compact_gid;
+        }
     }
 }

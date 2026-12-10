@@ -52,6 +52,14 @@ pub fn get_tile_offsets(
                         tile_offsets[tid_us * 2] = isect_id;
                     }
                 }
+            } else if isect_id != 0 {
+                // Padding has no tile, but the first sentinel closes the last
+                // valid range. Leaving its end at zero underflows end - start
+                // in the raster backward.
+                let prev_tid = tile_id_from_isect[isect_id as usize - 1];
+                if prev_tid < num_tiles {
+                    tile_offsets[prev_tid as usize * 2 + 1] = isect_id;
+                }
             }
         }
     }
