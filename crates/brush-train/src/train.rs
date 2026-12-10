@@ -1114,35 +1114,6 @@ async fn prune_points(
     (splats, refiner, start_splats - new_points)
 }
 
-#[cfg(test)]
-mod refine_selection_tests {
-    use super::*;
-
-    #[test]
-    fn compact_prune_keeps_order_and_skips_identity_indices() {
-        let keep = |mask: [bool; 4]| compact_keep_indices(&TensorData::from(mask), mask.len());
-        assert_eq!(keep([false; 4]), None);
-        assert_eq!(keep([true; 4]), Some(vec![]));
-        assert_eq!(keep([true, false, true, false]), Some(vec![1, 3]));
-    }
-
-    #[test]
-    fn oversized_rows_fill_budget_in_order_across_chunks_with_duplicates() {
-        let mut selected = HashSet::new();
-        selected.insert(1);
-        selected.insert(3);
-        collect_mask_hits(&mut selected, &TensorData::from([false, true, true]), 0, 4);
-        collect_mask_hits(
-            &mut selected,
-            &TensorData::from([true, false, true, true]),
-            3,
-            4,
-        );
-        collect_mask_hits(&mut selected, &TensorData::from([true]), 7, 4);
-        assert_eq!(selected, [1, 2, 3, 5].into_iter().collect());
-    }
-}
-
 /// Sample a background color: base + uniform noise in [-strength, +strength], clamped to [0, 1].
 fn sample_background_color<R: rand::Rng + ?Sized>(
     base: glam::Vec3,
@@ -1435,5 +1406,34 @@ mod foreground_tests {
                 "conversion and the next training step must preserve the frozen setting"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod refine_selection_tests {
+    use super::*;
+
+    #[test]
+    fn compact_prune_keeps_order_and_skips_identity_indices() {
+        let keep = |mask: [bool; 4]| compact_keep_indices(&TensorData::from(mask), mask.len());
+        assert_eq!(keep([false; 4]), None);
+        assert_eq!(keep([true; 4]), Some(vec![]));
+        assert_eq!(keep([true, false, true, false]), Some(vec![1, 3]));
+    }
+
+    #[test]
+    fn oversized_rows_fill_budget_in_order_across_chunks_with_duplicates() {
+        let mut selected = HashSet::new();
+        selected.insert(1);
+        selected.insert(3);
+        collect_mask_hits(&mut selected, &TensorData::from([false, true, true]), 0, 4);
+        collect_mask_hits(
+            &mut selected,
+            &TensorData::from([true, false, true, true]),
+            3,
+            4,
+        );
+        collect_mask_hits(&mut selected, &TensorData::from([true]), 7, 4);
+        assert_eq!(selected, [1, 2, 3, 5].into_iter().collect());
     }
 }
