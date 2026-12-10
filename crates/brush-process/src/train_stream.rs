@@ -842,16 +842,41 @@ async fn export_checkpoint(
         tokio::fs::create_dir_all(&export_path)
             .await
             .with_context(|| format!("Creating export directory {}", export_path.display()))?;
-        // Training runs in metres; write the file back in the dataset's units.
-        let splat_data = brush_serde::splat_to_ply(splats.scaled(units_per_meter), up_axis)
+        // Write beside the final path so a failed chunk never publishes a
+        // truncated PLY or truncates a previous checkpoint.
+        let destination = export_path.join(&export_name);
+        let temporary =
+            destination.with_extension(format!("partial-{:016x}", rand::random::<u64>()));
+        let opened = tokio::fs::File::create_new(&temporary)
             .await
-            .context("Serializing splat data")?;
-        tokio::fs::write(export_path.join(&export_name), splat_data)
+            .context("Creating temporary checkpoint")?;
+        let mut partial = PartialCheckpoint(Some(temporary.clone()));
+        let mut file = opened;
+        let written =
+            brush_serde::export::write_splat_ply(&mut file, splats, up_axis, units_per_meter)
+                .await
+                .context("Serializing splat data");
+        drop(file);
+        written?;
+        tokio::fs::rename(temporary, &destination)
             .await
-            .context(format!("Failed to export ply {export_path:?}"))?;
+            .context("Publishing PLY checkpoint")?;
+        partial.0 = None;
         Ok(())
     })
     .await
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct PartialCheckpoint(Option<PathBuf>);
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for PartialCheckpoint {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 // A local wrapper around the existing export operation. Failures remain

@@ -1,13 +1,9 @@
-use std::vec;
-
-use brush_render::gaussian_splats::Splats;
-use brush_render::sh::sh_coeffs_for_degree;
-use burn::tensor::Transaction;
+use brush_render::{gaussian_splats::Splats, sh::sh_coeffs_for_degree};
+use burn::tensor::{Transaction, s};
 use glam::Vec3;
-use serde::ser::SerializeStruct;
-use serde::{Serialize, Serializer};
-use serde_ply::{SerializeError, SerializeOptions};
+use std::fmt::Write as _;
 use thiserror::Error;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 #[derive(Debug, Error)]
 pub enum ExportError {
@@ -16,192 +12,139 @@ pub enum ExportError {
     #[error("Failed to convert tensor data to f32 - data may be corrupted")]
     DataConversion,
     #[error("PLY serialization failed: {0}")]
-    Serialize(#[from] SerializeError),
+    Serialize(#[from] serde_ply::SerializeError),
+    #[error("Writing PLY data: {0}")]
+    Write(#[from] std::io::Error),
 }
 
-// Dynamic PLY structure that only includes needed SH coefficients
-#[derive(Debug)]
-struct DynamicPlyGaussian {
-    x: f32,
-    y: f32,
-    z: f32,
-    scale_0: f32,
-    scale_1: f32,
-    scale_2: f32,
-    opacity: f32,
-    rot_0: f32,
-    rot_1: f32,
-    rot_2: f32,
-    rot_3: f32,
-    f_dc_0: f32,
-    f_dc_1: f32,
-    f_dc_2: f32,
-    rest_coeffs: Vec<f32>,
+const CORE_FIELDS: [&str; 14] = [
+    "x", "y", "z", "scale_0", "scale_1", "scale_2", "opacity", "rot_0", "rot_1", "rot_2", "rot_3",
+    "f_dc_0", "f_dc_1", "f_dc_2",
+];
+
+/// Write the native checkpoint without holding the full SH readback, per-point
+/// host objects and serialized output in memory together.
+pub async fn write_splat_ply(
+    writer: &mut (impl AsyncWrite + Unpin),
+    splats: Splats,
+    up_axis: Option<Vec3>,
+    units_per_meter: f32,
+) -> Result<(), ExportError> {
+    write_chunks(writer, splats, up_axis, units_per_meter, 16_384).await
 }
 
-impl Serialize for DynamicPlyGaussian {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        // Calculate total number of fields: 11 core + 3 DC + rest_coeffs
-        let field_count = 14 + self.rest_coeffs.len();
-        let mut state = serializer.serialize_struct("DynamicPlyGaussian", field_count)?;
-
-        state.serialize_field("x", &self.x)?;
-        state.serialize_field("y", &self.y)?;
-        state.serialize_field("z", &self.z)?;
-        state.serialize_field("scale_0", &self.scale_0)?;
-        state.serialize_field("scale_1", &self.scale_1)?;
-        state.serialize_field("scale_2", &self.scale_2)?;
-        state.serialize_field("opacity", &self.opacity)?;
-        state.serialize_field("rot_0", &self.rot_0)?;
-        state.serialize_field("rot_1", &self.rot_1)?;
-        state.serialize_field("rot_2", &self.rot_2)?;
-        state.serialize_field("rot_3", &self.rot_3)?;
-
-        // Serialize DC components
-        state.serialize_field("f_dc_0", &self.f_dc_0)?;
-        state.serialize_field("f_dc_1", &self.f_dc_1)?;
-        state.serialize_field("f_dc_2", &self.f_dc_2)?;
-
-        // Serialize rest coefficients.
-        const SH_NAMES: [&str; 72] = brush_serde_macros::sh_field_names!();
-        for (name, val) in SH_NAMES.iter().zip(&self.rest_coeffs) {
-            state.serialize_field(name, val)?;
-        }
-
-        state.end()
+async fn write_chunks(
+    writer: &mut (impl AsyncWrite + Unpin),
+    splats: Splats,
+    up_axis: Option<Vec3>,
+    units_per_meter: f32,
+    chunk_rows: usize,
+) -> Result<(), ExportError> {
+    let n = splats.num_splats() as usize;
+    let degree = splats.sh_degree();
+    let coeffs = sh_coeffs_for_degree(degree) as usize;
+    let mode = if splats.render_mip { "mip" } else { "default" };
+    let mut header =
+        String::from("ply\nformat binary_little_endian 1.0\ncomment Exported from Brush\n");
+    if let Some(up) = up_axis {
+        writeln!(header, "comment Vertical axis: {} {} {}", up.x, up.y, up.z).unwrap();
+    } else {
+        header.push_str("comment Vertical axis: y\n");
     }
-}
+    writeln!(
+        header,
+        "comment SH degree: {degree}\ncomment SplatRenderMode: {mode}\nelement vertex {n}"
+    )
+    .unwrap();
+    for field in CORE_FIELDS {
+        writeln!(header, "property float {field}").unwrap();
+    }
+    for i in 0..3 * (coeffs - 1) {
+        writeln!(header, "property float f_rest_{i}").unwrap();
+    }
+    header.push_str("end_header\n");
+    writer.write_all(header.as_bytes()).await?;
 
-#[derive(Serialize)]
-struct DynamicPly {
-    vertex: Vec<DynamicPlyGaussian>,
-}
-
-async fn read_splat_data(splats: Splats) -> Result<DynamicPly, ExportError> {
-    let data = Transaction::default()
-        .register(splats.transforms.val())
-        .register(splats.raw_opacities.val())
-        .register(splats.sh_coeffs.val().permute([0, 2, 1])) // Permute to inria format ([n, channel, coeffs]).
-        .execute_async()
-        .await
-        .map_err(|_fetch| ExportError::FetchFailed)?;
-
-    let vecs: Vec<Vec<f32>> = data
-        .into_iter()
-        .map(|x| {
-            x.try_into_vec()
-                .map_err(|_convert| ExportError::DataConversion)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let [transforms, raw_opacities, sh_coeffs]: [Vec<f32>; 3] = vecs
-        .try_into()
-        .map_err(|_convert| ExportError::DataConversion)?;
-
-    let sh_coeffs_num = sh_coeffs_for_degree(splats.sh_degree()) as usize;
-    let sh_degree = splats.sh_degree();
-
-    // Calculate how many rest coefficients we should export based on the actual SH degree
-    // SH coefficients structure:
-    // - DC component (degree 0): f_dc_0, f_dc_1, f_dc_2 (always present)
-    // - Rest coefficients: f_rest_0 through f_rest_N (degree 1+)
-    //
-    // Total coefficients per channel = (degree + 1)^2
-    // Rest coefficients per channel = total - 1 (excluding DC component)
-    // Examples:
-    // - Degree 0: 1 total, 0 rest coefficients per channel
-    // - Degree 1: 4 total, 3 rest coefficients per channel
-    // - Degree 2: 9 total, 8 rest coefficients per channel
-    // - Degree 3: 16 total, 15 rest coefficients per channel
-    let coeffs_per_channel = sh_coeffs_for_degree(sh_degree) as usize;
-    let rest_coeffs_per_channel = coeffs_per_channel - 1;
-
-    let vertices = (0..splats.num_splats())
-        .map(|i| {
-            let i = i as usize;
-            // Read SH data from [coeffs, channel] format
-            let sh_start = i * sh_coeffs_num * 3;
-            let sh_end = (i + 1) * sh_coeffs_num * 3;
-            let splat_sh = &sh_coeffs[sh_start..sh_end];
-            let [sh_red, sh_green, sh_blue] = [
-                &splat_sh[0..sh_coeffs_num],
-                &splat_sh[sh_coeffs_num..sh_coeffs_num * 2],
-                &splat_sh[sh_coeffs_num * 2..sh_coeffs_num * 3],
-            ];
-            let sh_red_rest = if sh_red.len() > 1 && rest_coeffs_per_channel > 0 {
-                &sh_red[1..=rest_coeffs_per_channel]
-            } else {
-                &[]
-            };
-            let sh_green_rest = if sh_green.len() > 1 && rest_coeffs_per_channel > 0 {
-                &sh_green[1..=rest_coeffs_per_channel]
-            } else {
-                &[]
-            };
-            let sh_blue_rest = if sh_blue.len() > 1 && rest_coeffs_per_channel > 0 {
-                &sh_blue[1..=rest_coeffs_per_channel]
-            } else {
-                &[]
-            };
-
-            let rest_coeffs = [sh_red_rest, sh_green_rest, sh_blue_rest].concat();
-            // transforms layout: means(3) + rotations(4) + log_scales(3) = stride 10
-            let t = i * 10;
-            // Normalize the quaternion before export.
-            let (r0, r1, r2, r3): (f32, f32, f32, f32) = (
-                transforms[t + 3],
-                transforms[t + 4],
-                transforms[t + 5],
-                transforms[t + 6],
-            );
-            let rn = (r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3).sqrt().max(1e-12);
-            DynamicPlyGaussian {
-                x: transforms[t],
-                y: transforms[t + 1],
-                z: transforms[t + 2],
-                scale_0: transforms[t + 7],
-                scale_1: transforms[t + 8],
-                scale_2: transforms[t + 9],
-                rot_0: r0 / rn,
-                rot_1: r1 / rn,
-                rot_2: r2 / rn,
-                rot_3: r3 / rn,
-                opacity: raw_opacities[i],
-                f_dc_0: sh_red[0],
-                f_dc_1: sh_green[0],
-                f_dc_2: sh_blue[0],
-                rest_coeffs,
+    let mut bytes = Vec::with_capacity(chunk_rows.min(n) * (11 + 3 * coeffs) * 4);
+    for start in (0..n).step_by(chunk_rows) {
+        let end = (start + chunk_rows).min(n);
+        let mut part = splats.clone();
+        part.transforms = part.transforms.map(|x| x.slice(s![start..end, ..]));
+        part.sh_coeffs = part.sh_coeffs.map(|x| x.slice(s![start..end, .., ..]));
+        part.raw_opacities = part.raw_opacities.map(|x| x.slice(s![start..end]));
+        part.min_scale = part.min_scale.map(|x| x.slice(s![start..end]));
+        if units_per_meter != 1.0 {
+            part = part.scaled(units_per_meter);
+        }
+        part = part.bake_min_scale();
+        let sh = part.sh_coeffs.val().without_autodiff();
+        let data = Transaction::default()
+            .register(part.transforms.val().without_autodiff())
+            .register(part.raw_opacities.val().without_autodiff())
+            .register(sh)
+            .execute_async()
+            .await
+            .map_err(|_| ExportError::FetchFailed)?;
+        let mut data = data.into_iter();
+        let mut next = || -> Result<Vec<f32>, ExportError> {
+            data.next()
+                .ok_or(ExportError::DataConversion)?
+                .try_into_vec()
+                .map_err(|_| ExportError::DataConversion)
+        };
+        let transforms = next()?;
+        let opacities = next()?;
+        let colors = next()?;
+        let rows = end - start;
+        if transforms.len() != rows * 10
+            || opacities.len() != rows
+            || colors.len() != rows * coeffs * 3
+        {
+            return Err(ExportError::DataConversion);
+        }
+        bytes.clear();
+        for ((t, opacity), sh) in transforms
+            .chunks_exact(10)
+            .zip(opacities)
+            .zip(colors.chunks_exact(coeffs * 3))
+        {
+            let norm = (t[3] * t[3] + t[4] * t[4] + t[5] * t[5] + t[6] * t[6])
+                .sqrt()
+                .max(1e-12);
+            for x in [
+                t[0],
+                t[1],
+                t[2],
+                t[7],
+                t[8],
+                t[9],
+                opacity,
+                t[3] / norm,
+                t[4] / norm,
+                t[5] / norm,
+                t[6] / norm,
+                sh[0],
+                sh[1],
+                sh[2],
+            ] {
+                bytes.extend_from_slice(&x.to_le_bytes());
             }
-        })
-        .collect();
-    Ok(DynamicPly { vertex: vertices })
+            for channel in 0..3 {
+                for basis in sh[3..].chunks_exact(3) {
+                    bytes.extend_from_slice(&basis[channel].to_le_bytes());
+                }
+            }
+        }
+        writer.write_all(&bytes).await?;
+    }
+    writer.flush().await?;
+    Ok(())
 }
 
 pub async fn splat_to_ply(splats: Splats, up_axis: Option<Vec3>) -> Result<Vec<u8>, ExportError> {
-    // Fold any 3D-filter floor into the stored scales/opacity so the ply holds
-    // ordinary derived values — the floor is never written as a separate field.
-    let splats = splats.bake_min_scale();
-    let sh_degree = splats.sh_degree();
-    let ply = read_splat_data(splats.clone()).await?;
-
-    let render_mode_str = if splats.render_mip { "mip" } else { "default" };
-
-    let mut comments = vec!["Exported from Brush".to_owned()];
-    if let Some(up) = up_axis {
-        comments.push(format!("Vertical axis: {} {} {}", up.x, up.y, up.z));
-    } else {
-        comments.push("Vertical axis: y".to_owned());
-    }
-    comments.push(format!("SH degree: {sh_degree}"));
-    comments.push(format!("SplatRenderMode: {render_mode_str}"));
-
-    Ok(serde_ply::to_bytes(
-        &ply,
-        SerializeOptions::binary_le().with_comments(comments),
-    )?)
+    let mut bytes = Vec::new();
+    write_splat_ply(&mut bytes, splats, up_axis, 1.0).await?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -251,18 +194,16 @@ mod tests {
             let splats = create_test_splats(degree);
             assert_eq!(splats.sh_degree(), degree);
 
-            let ply_data = read_splat_data(splats.clone()).await.unwrap();
-            let expected_rest_coeffs = if degree == 0 {
-                0
-            } else {
-                (sh_coeffs_for_degree(degree) - 1) * 3
-            };
-
+            let bytes = splat_to_ply(splats, None).await.unwrap();
+            let vertices = bytes
+                .windows(11)
+                .position(|s| s == b"end_header\n")
+                .unwrap()
+                + 11;
             assert_eq!(
-                ply_data.vertex[0].rest_coeffs.len(),
-                expected_rest_coeffs as usize
+                bytes.len() - vertices,
+                4 * (11 + 3 * sh_coeffs_for_degree(degree) as usize)
             );
-            assert!(splat_to_ply(splats, None).await.is_ok());
         }
     }
 
@@ -348,5 +289,26 @@ mod tests {
             assert_eq!(imported.sh_degree(), degree);
             assert_coeffs_match(&original, &imported).await;
         }
+    }
+
+    #[wasm_bindgen_test(unsupported = tokio::test)]
+    async fn streamed_export_handles_chunk_boundaries() {
+        use crate::test_utils::create_test_splats_with_count;
+        let device: burn::tensor::Device = brush_cube::test_helpers::test_device().await.into();
+        let dense = create_test_splats_with_count(3, 17);
+        let axis = Some(Vec3::Z);
+        let mut bytes = Vec::new();
+        write_chunks(&mut bytes, dense.clone(), axis, 10.0, 3)
+            .await
+            .unwrap();
+        let expected = splat_to_ply(dense.scaled(10.0), axis).await.unwrap();
+        assert_eq!(bytes, expected);
+        let msg = load_splat_from_ply(Cursor::new(bytes), None).await.unwrap();
+        assert_eq!(
+            msg.data
+                .into_splats(&device, SplatRenderMode::Default)
+                .num_splats(),
+            17
+        );
     }
 }
