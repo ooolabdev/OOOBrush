@@ -124,6 +124,7 @@ impl SplatBwdOps for CubeBackend {
         // stamp the weight onto the uniforms here rather than in the forward.
         let transforms = into_contiguous(transforms);
         let sh_coeffs = into_contiguous(sh_coeffs);
+        let sh_packed = sh_coeffs.shape()[2] == 1;
         let raw_opac = into_contiguous(raw_opac);
         let min_scale = into_contiguous(min_scale);
 
@@ -164,6 +165,7 @@ impl SplatBwdOps for CubeBackend {
                 mip_splat,
                 has_min_scale,
                 project_uniforms.sh_degree,
+                sh_packed,
                 project_uniforms.camera_model,
                 geometry_channels as u32,
             );

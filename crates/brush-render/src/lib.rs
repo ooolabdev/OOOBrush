@@ -17,6 +17,7 @@ pub mod dim_check;
 mod fusion;
 #[doc(hidden)]
 pub mod kernels;
+pub mod packed_sh;
 pub mod render_aux;
 pub mod shaders;
 
@@ -59,7 +60,9 @@ pub trait SplatOps: Backend {
     /// catch per-splat bookkeeping the backward produces: the refinement
     /// weight gradient, and the mean square of each splat's SH gradient, which
     /// the optimizer wants reduced and would otherwise square a full
-    /// `[N, coeffs, 3]` tensor to get. Only the `Autodiff` impl writes them;
+    /// `[N, coeffs, 3]` tensor to get. In compact SH mode the second holder
+    /// receives the visible gradient rows directly and the model's SH gradient
+    /// is consumed by the training optimizer. Only the `Autodiff` impl writes them;
     /// the concrete backends ignore both.
     /// `min_scale` is the per-splat Mip-Splatting scale floor `[N]`, folded
     /// into scales and opacity inside the projection kernels (and their
@@ -81,6 +84,7 @@ pub trait SplatOps: Backend {
         log_scale_offset: f32,
         refine_weight: FloatTensor<Self>,
         coeffs_grad_sq: FloatTensor<Self>,
+        compact_sh_grad: bool,
         render_mode: SplatRenderMode,
         background: Vec3,
         pass: gaussian_splats::RasterPass,

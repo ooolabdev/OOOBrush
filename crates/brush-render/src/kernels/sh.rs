@@ -1,9 +1,8 @@
 //! Spherical harmonics (forward + VJP).
 //!
-//! Coefficients are stored 3-per-coefficient in a flat `Tensor<f32>`,
-//! packed without padding. Each splat occupies `num_sh_coeffs(degree) *
-//! 3` consecutive f32s starting at `global_gid * num_sh_coeffs(degree)
-//! * 3`.
+//! Each logical coefficient has three colour channels. Ordinary rows contain
+//! consecutive f32 coefficients. The opt-in packed layout decodes higher
+//! bands at the point of access and keeps the DC triplet in f32.
 //!
 //! Bases & weight constants follow Sloan, "Efficient Spherical Harmonic
 //! Evaluation" (JCGT 2013) — see <https://jcgt.org/published/0002/02/06/>.
@@ -23,9 +22,22 @@ pub fn num_sh_coeffs(#[comptime] degree: u32) -> comptime_type!(u32) {
 
 /// Read one coefficient (3 f32s) at the given f32-offset.
 #[cube]
-fn read_coeff(coeffs: &Tensor<f32>, base: u32) -> Vec3A {
-    let b = base as usize;
-    Vec3A::new(coeffs[b], coeffs[b + 1], coeffs[b + 2])
+fn read_coeff(
+    coeffs: &Tensor<f32>,
+    row: u32,
+    #[comptime] offset: u32,
+    #[comptime] packed: bool,
+) -> Vec3A {
+    if comptime![packed] {
+        Vec3A::new(
+            crate::packed_sh::kernels::read_value(coeffs, row, offset, 16u32),
+            crate::packed_sh::kernels::read_value(coeffs, row, offset + 1u32, 16u32),
+            crate::packed_sh::kernels::read_value(coeffs, row, offset + 2u32, 16u32),
+        )
+    } else {
+        let b = (row + offset) as usize;
+        Vec3A::new(coeffs[b], coeffs[b + 1], coeffs[b + 2])
+    }
 }
 
 /// Write one coefficient gradient (3 f32s) at the given f32-offset.
@@ -48,14 +60,15 @@ pub fn sh_coeffs_to_color(
     coeffs: &Tensor<f32>,
     coeff_base: u32,
     #[comptime] degree: u32,
+    #[comptime] packed: bool,
     v: Vec3A,
 ) -> Vec3A {
-    let mut color = read_coeff(coeffs, coeff_base).scale(SH_C0);
+    let mut color = read_coeff(coeffs, coeff_base, 0u32, packed).scale(SH_C0);
 
     if comptime![degree >= 1u32] {
-        let b1_0 = read_coeff(coeffs, coeff_base + 3u32);
-        let b1_1 = read_coeff(coeffs, coeff_base + 6u32);
-        let b1_2 = read_coeff(coeffs, coeff_base + 9u32);
+        let b1_0 = read_coeff(coeffs, coeff_base, 3u32, packed);
+        let b1_1 = read_coeff(coeffs, coeff_base, 6u32, packed);
+        let b1_2 = read_coeff(coeffs, coeff_base, 9u32, packed);
         let f0a = 0.488_602_5f32;
         color = color.add(b1_0.scale(-f0a * v.y()));
         color = color.add(b1_1.scale(f0a * v.z()));
@@ -73,11 +86,11 @@ pub fn sh_coeffs_to_color(
             let p_sh7 = f0b * v.x();
             let p_sh8 = f1a * fc1;
 
-            color = color.add(read_coeff(coeffs, coeff_base + 12u32).scale(p_sh4));
-            color = color.add(read_coeff(coeffs, coeff_base + 15u32).scale(p_sh5));
-            color = color.add(read_coeff(coeffs, coeff_base + 18u32).scale(p_sh6));
-            color = color.add(read_coeff(coeffs, coeff_base + 21u32).scale(p_sh7));
-            color = color.add(read_coeff(coeffs, coeff_base + 24u32).scale(p_sh8));
+            color = color.add(read_coeff(coeffs, coeff_base, 12u32, packed).scale(p_sh4));
+            color = color.add(read_coeff(coeffs, coeff_base, 15u32, packed).scale(p_sh5));
+            color = color.add(read_coeff(coeffs, coeff_base, 18u32, packed).scale(p_sh6));
+            color = color.add(read_coeff(coeffs, coeff_base, 21u32, packed).scale(p_sh7));
+            color = color.add(read_coeff(coeffs, coeff_base, 24u32, packed).scale(p_sh8));
 
             if comptime![degree >= 3u32] {
                 let f0c = -2.285_229f32 * z2 + 0.457_045_8f32;
@@ -93,13 +106,13 @@ pub fn sh_coeffs_to_color(
                 let p_sh14 = f1b * fc1;
                 let p_sh15 = f2a * fc2;
 
-                color = color.add(read_coeff(coeffs, coeff_base + 27u32).scale(p_sh9));
-                color = color.add(read_coeff(coeffs, coeff_base + 30u32).scale(p_sh10));
-                color = color.add(read_coeff(coeffs, coeff_base + 33u32).scale(p_sh11));
-                color = color.add(read_coeff(coeffs, coeff_base + 36u32).scale(p_sh12));
-                color = color.add(read_coeff(coeffs, coeff_base + 39u32).scale(p_sh13));
-                color = color.add(read_coeff(coeffs, coeff_base + 42u32).scale(p_sh14));
-                color = color.add(read_coeff(coeffs, coeff_base + 45u32).scale(p_sh15));
+                color = color.add(read_coeff(coeffs, coeff_base, 27u32, packed).scale(p_sh9));
+                color = color.add(read_coeff(coeffs, coeff_base, 30u32, packed).scale(p_sh10));
+                color = color.add(read_coeff(coeffs, coeff_base, 33u32, packed).scale(p_sh11));
+                color = color.add(read_coeff(coeffs, coeff_base, 36u32, packed).scale(p_sh12));
+                color = color.add(read_coeff(coeffs, coeff_base, 39u32, packed).scale(p_sh13));
+                color = color.add(read_coeff(coeffs, coeff_base, 42u32, packed).scale(p_sh14));
+                color = color.add(read_coeff(coeffs, coeff_base, 45u32, packed).scale(p_sh15));
 
                 if comptime![degree >= 4u32] {
                     let f0d = v.z() * (-4.683_326f32 * z2 + 2.007_139_6f32);
@@ -118,15 +131,15 @@ pub fn sh_coeffs_to_color(
                     let p_sh23 = f2b * fc2;
                     let p_sh24 = f3a * fc3;
 
-                    color = color.add(read_coeff(coeffs, coeff_base + 48u32).scale(p_sh16));
-                    color = color.add(read_coeff(coeffs, coeff_base + 51u32).scale(p_sh17));
-                    color = color.add(read_coeff(coeffs, coeff_base + 54u32).scale(p_sh18));
-                    color = color.add(read_coeff(coeffs, coeff_base + 57u32).scale(p_sh19));
-                    color = color.add(read_coeff(coeffs, coeff_base + 60u32).scale(p_sh20));
-                    color = color.add(read_coeff(coeffs, coeff_base + 63u32).scale(p_sh21));
-                    color = color.add(read_coeff(coeffs, coeff_base + 66u32).scale(p_sh22));
-                    color = color.add(read_coeff(coeffs, coeff_base + 69u32).scale(p_sh23));
-                    color = color.add(read_coeff(coeffs, coeff_base + 72u32).scale(p_sh24));
+                    color = color.add(read_coeff(coeffs, coeff_base, 48u32, packed).scale(p_sh16));
+                    color = color.add(read_coeff(coeffs, coeff_base, 51u32, packed).scale(p_sh17));
+                    color = color.add(read_coeff(coeffs, coeff_base, 54u32, packed).scale(p_sh18));
+                    color = color.add(read_coeff(coeffs, coeff_base, 57u32, packed).scale(p_sh19));
+                    color = color.add(read_coeff(coeffs, coeff_base, 60u32, packed).scale(p_sh20));
+                    color = color.add(read_coeff(coeffs, coeff_base, 63u32, packed).scale(p_sh21));
+                    color = color.add(read_coeff(coeffs, coeff_base, 66u32, packed).scale(p_sh22));
+                    color = color.add(read_coeff(coeffs, coeff_base, 69u32, packed).scale(p_sh23));
+                    color = color.add(read_coeff(coeffs, coeff_base, 72u32, packed).scale(p_sh24));
                 }
             }
         }
@@ -144,6 +157,7 @@ pub fn sh_color_viewdir_vjp(
     coeffs: &Tensor<f32>,
     coeff_base: u32,
     #[comptime] degree: u32,
+    #[comptime] packed: bool,
     v: Vec3A,
     vc: Vec3A,
 ) -> Vec3A {
@@ -153,9 +167,9 @@ pub fn sh_color_viewdir_vjp(
 
     if comptime![degree >= 1u32] {
         let f0a = 0.488_602_5f32;
-        let s_n1 = read_coeff(coeffs, coeff_base + 3u32).dot(vc);
-        let s_z0 = read_coeff(coeffs, coeff_base + 6u32).dot(vc);
-        let s_p1 = read_coeff(coeffs, coeff_base + 9u32).dot(vc);
+        let s_n1 = read_coeff(coeffs, coeff_base, 3u32, packed).dot(vc);
+        let s_z0 = read_coeff(coeffs, coeff_base, 6u32, packed).dot(vc);
+        let s_p1 = read_coeff(coeffs, coeff_base, 9u32, packed).dot(vc);
         gx += -f0a * s_p1;
         gy += -f0a * s_n1;
         gz += f0a * s_z0;
@@ -166,11 +180,11 @@ pub fn sh_color_viewdir_vjp(
             let y = v.y();
             let c2 = -1.092_548_5f32;
             let f1a = 0.546_274_24f32;
-            let s_n2 = read_coeff(coeffs, coeff_base + 12u32).dot(vc);
-            let s_n1 = read_coeff(coeffs, coeff_base + 15u32).dot(vc);
-            let s_z0 = read_coeff(coeffs, coeff_base + 18u32).dot(vc);
-            let s_p1 = read_coeff(coeffs, coeff_base + 21u32).dot(vc);
-            let s_p2 = read_coeff(coeffs, coeff_base + 24u32).dot(vc);
+            let s_n2 = read_coeff(coeffs, coeff_base, 12u32, packed).dot(vc);
+            let s_n1 = read_coeff(coeffs, coeff_base, 15u32, packed).dot(vc);
+            let s_z0 = read_coeff(coeffs, coeff_base, 18u32, packed).dot(vc);
+            let s_p1 = read_coeff(coeffs, coeff_base, 21u32, packed).dot(vc);
+            let s_p2 = read_coeff(coeffs, coeff_base, 24u32, packed).dot(vc);
             gx += 2.0f32 * f1a * y * s_n2 + c2 * z * s_p1 + 2.0f32 * f1a * x * s_p2;
             gy += 2.0f32 * f1a * x * s_n2 + c2 * z * s_n1 - 2.0f32 * f1a * y * s_p2;
             gz += c2 * y * s_n1 + 2.0f32 * 0.946_174_7f32 * z * s_z0 + c2 * x * s_p1;
@@ -185,13 +199,13 @@ pub fn sh_color_viewdir_vjp(
                 let c0c = -2.285_229f32;
                 let f0c = c0c * z2 + 0.457_045_8f32;
                 let f0c_dz = 2.0f32 * c0c * z;
-                let s_n3 = read_coeff(coeffs, coeff_base + 27u32).dot(vc);
-                let s_n2 = read_coeff(coeffs, coeff_base + 30u32).dot(vc);
-                let s_n1 = read_coeff(coeffs, coeff_base + 33u32).dot(vc);
-                let s_z0 = read_coeff(coeffs, coeff_base + 36u32).dot(vc);
-                let s_p1 = read_coeff(coeffs, coeff_base + 39u32).dot(vc);
-                let s_p2 = read_coeff(coeffs, coeff_base + 42u32).dot(vc);
-                let s_p3 = read_coeff(coeffs, coeff_base + 45u32).dot(vc);
+                let s_n3 = read_coeff(coeffs, coeff_base, 27u32, packed).dot(vc);
+                let s_n2 = read_coeff(coeffs, coeff_base, 30u32, packed).dot(vc);
+                let s_n1 = read_coeff(coeffs, coeff_base, 33u32, packed).dot(vc);
+                let s_z0 = read_coeff(coeffs, coeff_base, 36u32, packed).dot(vc);
+                let s_p1 = read_coeff(coeffs, coeff_base, 39u32, packed).dot(vc);
+                let s_p2 = read_coeff(coeffs, coeff_base, 42u32, packed).dot(vc);
+                let s_p3 = read_coeff(coeffs, coeff_base, 45u32, packed).dot(vc);
                 let d12_z = 3.0f32 * 1.865_881_7f32 * z2 - 1.119_529f32;
                 gx += f2a * 6.0f32 * x * y * s_n3
                     + 2.0f32 * f1b * y * s_n2
@@ -231,15 +245,15 @@ pub fn sh_color_viewdir_vjp(
                     let dp_sh6_dz = 2.0f32 * 0.946_174_7f32 * z;
                     let dp_sh20_dz =
                         1.984_313_5f32 * (p_sh12 + z * dp_sh12_dz) - 1.006_230_6f32 * dp_sh6_dz;
-                    let s_n4 = read_coeff(coeffs, coeff_base + 48u32).dot(vc);
-                    let s_n3 = read_coeff(coeffs, coeff_base + 51u32).dot(vc);
-                    let s_n2 = read_coeff(coeffs, coeff_base + 54u32).dot(vc);
-                    let s_n1 = read_coeff(coeffs, coeff_base + 57u32).dot(vc);
-                    let s_z0 = read_coeff(coeffs, coeff_base + 60u32).dot(vc);
-                    let s_p1 = read_coeff(coeffs, coeff_base + 63u32).dot(vc);
-                    let s_p2 = read_coeff(coeffs, coeff_base + 66u32).dot(vc);
-                    let s_p3 = read_coeff(coeffs, coeff_base + 69u32).dot(vc);
-                    let s_p4 = read_coeff(coeffs, coeff_base + 72u32).dot(vc);
+                    let s_n4 = read_coeff(coeffs, coeff_base, 48u32, packed).dot(vc);
+                    let s_n3 = read_coeff(coeffs, coeff_base, 51u32, packed).dot(vc);
+                    let s_n2 = read_coeff(coeffs, coeff_base, 54u32, packed).dot(vc);
+                    let s_n1 = read_coeff(coeffs, coeff_base, 57u32, packed).dot(vc);
+                    let s_z0 = read_coeff(coeffs, coeff_base, 60u32, packed).dot(vc);
+                    let s_p1 = read_coeff(coeffs, coeff_base, 63u32, packed).dot(vc);
+                    let s_p2 = read_coeff(coeffs, coeff_base, 66u32, packed).dot(vc);
+                    let s_p3 = read_coeff(coeffs, coeff_base, 69u32, packed).dot(vc);
+                    let s_p4 = read_coeff(coeffs, coeff_base, 72u32, packed).dot(vc);
                     gx += f3a * 4.0f32 * fs2 * s_n4
                         + f2b * 3.0f32 * fs1 * s_n3
                         + f1c * 2.0f32 * y * s_n2

@@ -1,8 +1,8 @@
 use anyhow::Context;
 use brush_dataset::scene::view_to_packed_data;
 use brush_loss::{ImageLossConfig, image_loss, image_loss_foreground};
-use brush_render::bwd::render_splats;
-use brush_render::gaussian_splats::Splats;
+use brush_render::bwd::render_splats_for_training;
+use brush_render::gaussian_splats::{RasterPass, Splats};
 use burn::{
     prelude::Module,
     tensor::{Device, Int, Tensor, TensorData, s},
@@ -99,7 +99,18 @@ pub async fn compute_pup_scores(
         let mut splats: Splats = splats.clone().train();
         splats.transforms = splats.transforms.map(|t: Tensor<2>| t.require_grad());
 
-        let diff_out = render_splats(splats.clone(), &view.camera, img_size, Vec3::ZERO).await;
+        // PUP uses only transform derivatives. Keep the canonical packed SH
+        // rows through projection instead of expanding a dense model per view.
+        let packed_sh = splats.sh_coeffs.dims()[2] == 1;
+        let diff_out = render_splats_for_training(
+            splats.clone(),
+            &view.camera,
+            img_size,
+            Vec3::ZERO,
+            RasterPass::Backward,
+            packed_sh,
+        )
+        .await;
         let gt_packed: Tensor<2, Int> = Tensor::from_data(gt_data, device);
         let l1_cfg = ImageLossConfig {
             l1_weight: 1.0,

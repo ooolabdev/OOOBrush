@@ -46,6 +46,7 @@ impl SplatOps for CubeBackend {
         log_scale_offset: f32,
         _refine_weight: FloatTensor<Self>,
         _coeffs_grad_sq: FloatTensor<Self>,
+        _compact_sh_grad: bool,
         render_mode: SplatRenderMode,
         background: Vec3,
         pass: RasterPass,
@@ -64,11 +65,20 @@ impl SplatOps for CubeBackend {
 
         DimCheck::new()
             .check_dims("transforms", &transforms, &["D".into(), 10.into()])
-            .check_dims("sh_coeffs", &sh_coeffs, &["D".into(), "C".into(), 3.into()])
+            .check_dims(
+                "sh_coeffs",
+                &sh_coeffs,
+                &["D".into(), "C".into(), "*".into()],
+            )
             .check_dims("raw_opacities", &raw_opacities, &["D".into()]);
 
         let total_splats = transforms.shape()[0] as u32;
-        let sh_degree = sh_degree_from_coeffs(sh_coeffs.shape()[1] as u32);
+        let channels = sh_coeffs.shape()[2];
+        let sh_packed = channels == 1;
+        let sh_degree = sh_degree_from_coeffs(crate::packed_sh::coeffs_in_value_row(
+            sh_coeffs.shape()[1],
+            channels,
+        ) as u32);
         let mip_splat = matches!(render_mode, SplatRenderMode::Mip);
 
         // Cull splats beyond the lens' diagonal fov with some margin, but never
@@ -238,6 +248,7 @@ impl SplatOps for CubeBackend {
                 has_min_scale,
                 bwd_info,
                 sh_degree,
+                sh_packed,
                 camera.camera_model,
                 geometry_channels as u32,
             );

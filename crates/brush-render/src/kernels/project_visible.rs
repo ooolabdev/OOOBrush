@@ -18,7 +18,11 @@ pub const WG_SIZE: u32 = 256;
 // `expr();` plus a trailing `()` placeholder, which trips
 // `semicolon_if_nothing_returned`. False positive — the macro already provides
 // the semicolon. Silence here rather than in the kernel body.
-#[allow(clippy::semicolon_if_nothing_returned)]
+// These independent compile-time switches select GPU kernel variants.
+#[allow(
+    clippy::semicolon_if_nothing_returned,
+    clippy::fn_params_excessive_bools
+)]
 #[cube(launch)]
 pub fn project_visible_kernel(
     transforms: &Tensor<f32>,
@@ -33,6 +37,7 @@ pub fn project_visible_kernel(
     #[comptime] has_min_scale: bool,
     #[comptime] bwd_info: bool,
     #[comptime] sh_degree: u32,
+    #[comptime] sh_packed: bool,
     #[comptime] camera_model: CameraModel,
     #[comptime] geometry_channels: u32,
 ) {
@@ -71,8 +76,13 @@ pub fn project_visible_kernel(
     // would already be culled in PF.
     let v = mean.sub(u.camera_pos()).normalize();
 
-    let coeff_base = global_gid * comptime![num_sh_coeffs(sh_degree) * 3u32];
-    let raw = sh_coeffs_to_color(coeffs, coeff_base, sh_degree, v);
+    let channels = comptime![num_sh_coeffs(sh_degree) * 3u32];
+    let row_stride = comptime![if sh_packed {
+        4 + (channels - 3).div_ceil(2)
+    } else {
+        channels
+    }];
+    let raw = sh_coeffs_to_color(coeffs, global_gid * row_stride, sh_degree, sh_packed, v);
     // SH-to-color offset.
     let cr = raw.x() + 0.5f32;
     let cg = raw.y() + 0.5f32;

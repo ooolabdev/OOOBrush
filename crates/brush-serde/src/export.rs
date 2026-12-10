@@ -1,4 +1,4 @@
-use brush_render::{gaussian_splats::Splats, sh::sh_coeffs_for_degree};
+use brush_render::{gaussian_splats::Splats, packed_sh, sh::sh_coeffs_for_degree};
 use burn::tensor::{Transaction, s};
 use glam::Vec3;
 use std::fmt::Write as _;
@@ -77,20 +77,20 @@ async fn write_chunks(
             part = part.scaled(units_per_meter);
         }
         part = part.bake_min_scale();
-        let sh = part.sh_coeffs.val().without_autodiff();
+        let sh = packed_sh::decode(part.sh_coeffs.val().without_autodiff(), coeffs, 16);
         let data = Transaction::default()
             .register(part.transforms.val().without_autodiff())
             .register(part.raw_opacities.val().without_autodiff())
             .register(sh)
             .execute_async()
             .await
-            .map_err(|_| ExportError::FetchFailed)?;
+            .map_err(|_fetch| ExportError::FetchFailed)?;
         let mut data = data.into_iter();
         let mut next = || -> Result<Vec<f32>, ExportError> {
             data.next()
                 .ok_or(ExportError::DataConversion)?
                 .try_into_vec()
-                .map_err(|_| ExportError::DataConversion)
+                .map_err(|_conversion| ExportError::DataConversion)
         };
         let transforms = next()?;
         let opacities = next()?;
@@ -292,13 +292,14 @@ mod tests {
     }
 
     #[wasm_bindgen_test(unsupported = tokio::test)]
-    async fn streamed_export_handles_chunk_boundaries() {
+    async fn streamed_export_handles_chunk_boundaries_and_packed_coefficients() {
         use crate::test_utils::create_test_splats_with_count;
         let device: burn::tensor::Device = brush_cube::test_helpers::test_device().await.into();
-        let dense = create_test_splats_with_count(3, 17);
+        let packed = create_test_splats_with_count(3, 17).with_packed_sh();
+        let dense = packed.clone().with_unpacked_sh();
         let axis = Some(Vec3::Z);
         let mut bytes = Vec::new();
-        write_chunks(&mut bytes, dense.clone(), axis, 10.0, 3)
+        write_chunks(&mut bytes, packed, axis, 10.0, 3)
             .await
             .unwrap();
         let expected = splat_to_ply(dense.scaled(10.0), axis).await.unwrap();

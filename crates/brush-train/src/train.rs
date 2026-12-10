@@ -2,6 +2,7 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 use crate::{
     adam_scaled::{AdamScaled, AdamState},
+    compact_sh::CompactShGrad,
     config::{GeometryLossWeights, TrainConfig},
     geometry::GeometryStep,
     msg::{RefineStats, TrainStepStats},
@@ -12,7 +13,7 @@ use crate::{
 };
 use brush_dataset::scene::SceneBatch;
 use brush_loss::{ImageLossConfig, image_loss, image_loss_foreground};
-use brush_render::bwd::render_splats_with_pass;
+use brush_render::bwd::render_splats_for_training;
 use brush_render::gaussian_splats::Splats;
 use brush_render::{AlphaMode, bounding_box::BoundingBox, sh::sh_coeffs_for_degree};
 use burn::{
@@ -223,7 +224,14 @@ impl SplatTrainer {
     }
 
     pub async fn step(&mut self, batch: SceneBatch, splats: Splats) -> (Splats, TrainStepStats) {
-        let mut splats = splats;
+        let update_sh = splats.sh_coeffs.val().is_require_grad();
+        let mut splats = if !update_sh {
+            splats
+        } else if self.config.sh_storage.use_compact() {
+            splats.with_packed_sh()
+        } else {
+            splats.with_unpacked_sh()
+        };
 
         // Track max SH degree from the first splats we see.
         if self.step_count == 0 {
@@ -285,18 +293,20 @@ impl SplatTrainer {
             refine_weight,
             max_radius,
             coeffs_grad_sq,
+            compact_sh,
         ) = {
             // The splats already carry their 3D-filter floor (set at refine);
             // the render path folds it in. Optimizer/refine work on raw params.
             let render_input = splats.clone();
             let geometry =
                 GeometryStep::new(self.geometry_weights, self.step_count, &batch.geometry);
-            let diff_out = render_splats_with_pass(
+            let diff_out = render_splats_for_training(
                 render_input,
                 &camera,
                 img_size,
                 background,
                 geometry.raster_pass(),
+                self.config.compact_sh_gradients || self.config.sh_storage.use_compact(),
             )
             .instrument(trace_span!("Forward"))
             .await;
@@ -378,7 +388,28 @@ impl SplatTrainer {
             // Strip the autodiff graph off the loss so consumers can read the
             // scalar later without keeping the backward pass alive.
             let loss_inner = loss.clone().inner();
+            if crate::vram_profile::enabled(self.step_count) {
+                log::info!(
+                    "Training projection: iteration={} splats={} visible={} intersections={}",
+                    self.step_count,
+                    splats.num_splats(),
+                    diff_out.num_visible,
+                    diff_out.num_intersections
+                );
+            }
+            crate::vram_profile::sample(
+                &device,
+                self.step_count,
+                "before-backward",
+                splats.num_splats(),
+            );
             let mut grads = splats.bwd_validate(loss).await;
+            crate::vram_profile::sample(
+                &device,
+                self.step_count,
+                "after-backward",
+                splats.num_splats(),
+            );
 
             let refine_weight = refine_weight_holder
                 .grad_remove(&mut grads)
@@ -386,10 +417,34 @@ impl SplatTrainer {
                 .without_autodiff();
             // Reduced in the backward off the compact rows, so the dense SH
             // gradient never gets squared just to be summed away.
-            let coeffs_grad_sq = diff_out
-                .coeffs_grad_sq_holder
-                .grad_remove(&mut grads)
-                .map(Tensor::without_autodiff);
+            let (coeffs_grad_sq, compact_sh) = if let Some((holder, compact_from_global)) =
+                diff_out.compact_sh_grad
+            {
+                let rows = holder
+                    .grad_remove(&mut grads)
+                    .expect("compact SH gradient missing from primary backward")
+                    .without_autodiff();
+                #[cfg(any(test, feature = "debug-validation"))]
+                if brush_render::validation::enabled() {
+                    brush_render::validation::validate_gradient(rows.clone(), "compact_sh_coeffs")
+                        .await;
+                }
+                (
+                    None,
+                    Some(CompactShGrad {
+                        rows,
+                        compact_from_global,
+                    }),
+                )
+            } else {
+                (
+                    diff_out
+                        .coeffs_grad_sq_holder
+                        .grad_remove(&mut grads)
+                        .map(Tensor::without_autodiff),
+                    None,
+                )
+            };
 
             (
                 grads,
@@ -400,6 +455,7 @@ impl SplatTrainer {
                 refine_weight,
                 max_radius,
                 coeffs_grad_sq,
+                compact_sh,
             )
         };
 
@@ -430,6 +486,7 @@ impl SplatTrainer {
 
         optimizer.transforms.scaling = Some(lr_scaling);
 
+        crate::vram_profile::sample(&device, self.step_count, "before-adam", splats.num_splats());
         splats = trace_span!("Optimizer step").in_scope(|| {
             splats.transforms = trace_span!("Transforms step").in_scope(|| {
                 step_param(
@@ -442,6 +499,23 @@ impl SplatTrainer {
                 )
             });
             splats.sh_coeffs = trace_span!("SH Coeffs step").in_scope(|| {
+                if let Some(compact) = compact_sh {
+                    if !update_sh {
+                        return splats.sh_coeffs;
+                    }
+                    return splats.sh_coeffs.map(|t| {
+                        let extra = t.grad_remove(&mut grads).map(Tensor::without_autodiff);
+                        let values = compact.step(
+                            &optimizer.adam,
+                            self.config.lr_coeffs_dc,
+                            t.inner(),
+                            extra.as_ref(),
+                            &mut optimizer.sh_coeffs,
+                            self.config.sh_storage.quantize_momentum(),
+                        );
+                        Tensor::from_inner(values).require_grad()
+                    });
+                }
                 step_param(
                     &optimizer.adam,
                     self.config.lr_coeffs_dc,
@@ -463,6 +537,7 @@ impl SplatTrainer {
             });
             splats
         });
+        crate::vram_profile::sample(&device, self.step_count, "after-adam", splats.num_splats());
 
         trace_span!("Housekeeping").in_scope(|| {
             // Refine state accumulates on the inner (non-autodiff) device.
@@ -957,6 +1032,7 @@ mod foreground_tests {
     use super::*;
     use brush_dataset::foreground::ForegroundValidity;
     use brush_render::{camera::Camera, gaussian_splats::SplatRenderMode};
+    use burn::module::Module;
     use glam::{Quat, Vec3};
 
     #[tokio::test]
@@ -1054,6 +1130,7 @@ mod foreground_tests {
         type StepOutput = (f32, Vec<f32>, Vec<f32>, Vec<f32>);
         async fn run(trainer: &mut SplatTrainer, batch: SceneBatch, splats: Splats) -> StepOutput {
             let (model, stats) = trainer.step(batch, splats).await;
+            let model = model.with_unpacked_sh();
             let loss = stats.loss.into_scalar_async::<f32>().await.unwrap();
             let transforms = model
                 .transforms
@@ -1111,6 +1188,118 @@ mod foreground_tests {
             assert_equivalent(has_alpha, "same ignored source", &a, &repeat);
             let b = run(&mut b, batch(has_alpha, 255), splats.clone()).await;
             assert_equivalent(has_alpha, "changed ignored source", &a, &b);
+        }
+
+        // Exercise the compact optimization with all three geometric terms
+        // already active and with independent RGBA/foreground supervision.
+        let degree_three = splats.valid().with_sh_degree(3).train();
+        assert!(
+            degree_three.sh_coeffs.val().is_require_grad(),
+            "fixture should train SH after the degree change"
+        );
+        use crate::config::ShStorage;
+        let mut dense = None;
+        for sh_storage in [ShStorage::Fp32, ShStorage::Quant16, ShStorage::Quant16M8] {
+            let mut reference = None;
+            for (compact_sh_gradients, ignored) in [(false, 0), (true, 0), (true, 255)] {
+                if sh_storage.use_compact() && !compact_sh_gradients {
+                    continue;
+                }
+                let config = TrainConfig {
+                    compact_sh_gradients,
+                    sh_storage,
+                    ..cfg.clone()
+                };
+                let mut trainer = SplatTrainer::new_seeded(&config, &device, bounds, 73);
+                trainer.step_count = 1000;
+                let mut input = batch(true, ignored);
+                let gh = h / brush_dataset::scene::GEOMETRY_STRIDE;
+                let gw = w / brush_dataset::scene::GEOMETRY_STRIDE;
+                input.geometry = brush_dataset::scene::GeometryMaps {
+                    depth: Some(TensorData::new(vec![2f32; gh * gw], [gh, gw])),
+                    normals: Some(TensorData::new(
+                        [0f32, 0., -1.].repeat(gh * gw),
+                        [gh, gw, 3],
+                    )),
+                    free_space: Some((
+                        [1., 1.7, 2.4],
+                        TensorData::new(vec![2f32; gh * gw], [gh, gw]),
+                    )),
+                };
+                let actual = run(&mut trainer, input, degree_three.clone()).await;
+                if !compact_sh_gradients {
+                    assert!(
+                        actual.3.chunks_exact(48).any(|s| (s[0] - 0.1).abs() > 1e-6),
+                        "the reference optimizer should update a visible DC coefficient"
+                    );
+                    dense = Some(actual);
+                } else {
+                    if sh_storage == ShStorage::Fp32 {
+                        assert_equivalent(
+                            true,
+                            "compact SH3 versus dense",
+                            dense.as_ref().unwrap(),
+                            &actual,
+                        );
+                    }
+                    if let Some(reference) = &reference {
+                        assert_equivalent(
+                            true,
+                            "active geometry changed ignored source",
+                            reference,
+                            &actual,
+                        );
+                    } else {
+                        reference = Some(actual);
+                    }
+                }
+            }
+            let config = TrainConfig {
+                compact_sh_gradients: true,
+                sh_storage,
+                ..cfg.clone()
+            };
+            let mut trainer = SplatTrainer::new_seeded(&config, &device, bounds, 73);
+            let (mut model, _) = trainer.step(batch(true, 0), degree_three.clone()).await;
+            let old_sh = model.sh_coeffs.val().into_data_async().await.unwrap();
+            async fn sh_state(trainer: &SplatTrainer) -> (usize, TensorData, TensorData) {
+                let m = trainer
+                    .optim
+                    .as_ref()
+                    .unwrap()
+                    .sh_coeffs
+                    .momentum
+                    .as_ref()
+                    .unwrap();
+                (
+                    m.time,
+                    m.moment_1.clone().into_data_async().await.unwrap(),
+                    m.moment_2.clone().into_data_async().await.unwrap(),
+                )
+            }
+            let old_state = sh_state(&trainer).await;
+            model.sh_coeffs = model.sh_coeffs.set_require_grad(false);
+            let (model, _) = trainer.step(batch(true, 0), model.valid().train()).await;
+            assert_eq!(
+                old_state,
+                sh_state(&trainer).await,
+                "frozen SH must preserve both moments and Adam's clock"
+            );
+            assert_eq!(
+                old_sh,
+                model.sh_coeffs.val().into_data_async().await.unwrap(),
+                "frozen SH storage must be unchanged"
+            );
+            assert!(
+                !model
+                    .with_unpacked_sh()
+                    .valid()
+                    .train()
+                    .sh_coeffs
+                    .val()
+                    .is_require_grad(),
+                "conversion and the next training step must preserve the frozen setting"
+            );
         }
     }
 }

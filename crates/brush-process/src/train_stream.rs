@@ -172,7 +172,12 @@ pub(crate) async fn train_stream(
     };
 
     diagnostics.counts(init_splats.num_splats(), None);
-    let init_splats = init_splats.with_sh_degree(train_stream_config.model_config.sh_degree);
+    let degree = train_stream_config.model_config.sh_degree;
+    let init_splats = if train_stream_config.train_config.sh_storage.use_compact() {
+        init_splats.with_packed_sh_degree(degree)
+    } else {
+        init_splats.with_sh_degree(degree)
+    };
     log::info!(
         "Initial splats initialized in {:.3}s: {} splats",
         init_started.elapsed().as_secs_f64(),
@@ -189,16 +194,16 @@ pub(crate) async fn train_stream(
     // The trainer owns its working `splats` locally and publishes a
     // clone to the `Slot` after every modification (train
     // step, refine, LOD decimation).
-    let mut splats: Splats = init_splats.clone();
-    let bounds = get_splat_bounds(init_splats.clone(), BOUND_PERCENTILE).await;
+    let mut splats = init_splats;
+    let bounds = get_splat_bounds(splats.clone(), BOUND_PERCENTILE).await;
     slot.set(0, splats.clone());
     emitter
         .emit(ProcessMessage::SplatsUpdated {
             up_axis,
             frame: 0,
             total_frames: 1,
-            num_splats: init_splats.num_splats(),
-            sh_degree: init_splats.sh_degree(),
+            num_splats: splats.num_splats(),
+            sh_degree: splats.sh_degree(),
             scene_scale: bounds.median_size(),
         })
         .await;
@@ -259,7 +264,7 @@ pub(crate) async fn train_stream(
     let export_path = base_path.join(&export_path_str);
     // Normalize path components
     let export_path: PathBuf = export_path.components().collect();
-    let sh_degree = init_splats.sh_degree();
+    let sh_degree = splats.sh_degree();
 
     let training_steps = train_stream_config.train_config.total_train_iters;
     let lod_levels = train_stream_config.train_config.lod_levels;
@@ -405,6 +410,12 @@ pub(crate) async fn train_stream(
             && phase_iter.is_multiple_of(train_stream_config.train_config.refine_every)
             && phase_progress <= 0.95
         {
+            brush_train::vram_profile::event(
+                device,
+                iter + 1,
+                "before-refine",
+                splats.num_splats(),
+            );
             diagnostics.stage("refine", Some(iter + 1));
             diagnostics.counts(splats.num_splats(), None);
             let (new_splats, refine_stats) = trainer
@@ -413,6 +424,7 @@ pub(crate) async fn train_stream(
                 })
                 .await;
             splats = new_splats;
+            brush_train::vram_profile::event(device, iter + 1, "after-refine", splats.num_splats());
             refine_stats
         } else {
             RefineStats {
@@ -839,6 +851,9 @@ async fn export_checkpoint(
         .unwrap_or_default()
         .to_string_lossy();
     log_checkpoint_export(&display_name, iter, async {
+        let device = splats.device();
+        let count = splats.num_splats();
+        brush_train::vram_profile::event(&device, iter, "before-export", count);
         tokio::fs::create_dir_all(&export_path)
             .await
             .with_context(|| format!("Creating export directory {}", export_path.display()))?;
@@ -862,6 +877,7 @@ async fn export_checkpoint(
             .await
             .context("Publishing PLY checkpoint")?;
         partial.0 = None;
+        brush_train::vram_profile::event(&device, iter, "after-export", count);
         Ok(())
     })
     .await

@@ -19,7 +19,7 @@ use burn::{
         },
         tensor::{FloatTensor, IntTensor},
     },
-    tensor::{DType, Shape, Tensor},
+    tensor::{DType, Int, Shape, Tensor},
 };
 use glam::Vec3;
 
@@ -124,6 +124,7 @@ struct GaussianBackwardState<B: Backend> {
     project_uniforms: ProjectUniforms,
     global_from_compact_gid: IntTensor<B>,
     compact_from_global: IntTensor<B>,
+    compact_sh_grad: bool,
 
     out_img: FloatTensor<B>,
     compact_gid_from_isect: IntTensor<B>,
@@ -188,12 +189,9 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
             v_combined,
         );
 
-        // The kernels write compact gradients with a zero row in front, and
-        // `compact_from_global` points culled splats at that row, so one
-        // gather expands each to the dense param shape. burn runs each as its
-        // own fused kernel rather than folding it into the optimizer's, so the
-        // dense gradient is still written, but only once and with no
-        // zero-fill. `tests/fusion.rs` holds that shape in place.
+        // Row zero is the gradient of every culled splat. The generic path
+        // expands each parameter with a single gather. Training can instead
+        // pass the SH rows and this map directly to Adam.
         let inv = state.compact_from_global;
         let dense = |compact: FloatTensor<B>| B::float_select(compact, 0, inv.clone());
         let compact_coeffs = splat_grads.v_coeffs.clone();
@@ -206,7 +204,9 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
             grads.register::<B>(node.id, dense(splat_grads.v_refine_weight));
         }
 
-        if let Some(node) = coeffs_parent {
+        if !state.compact_sh_grad
+            && let Some(node) = coeffs_parent
+        {
             grads.register::<B>(node.id, dense(splat_grads.v_coeffs));
         }
 
@@ -219,6 +219,10 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
         // result skips squaring the dense `[N, coeffs, 3]` gradient, which
         // burn will not fuse into the reduce that consumes it.
         if let Some(node) = coeffs_grad_sq_parent {
+            if state.compact_sh_grad {
+                grads.register::<B>(node.id, compact_coeffs);
+                return;
+            }
             let coeffs = state.project_uniforms.sh_degree;
             let trailing = (sh_coeffs_for_degree(coeffs) * 3) as f32;
             let sq = B::float_mul(compact_coeffs.clone(), compact_coeffs);
@@ -233,6 +237,7 @@ pub struct SplatOutputDiff {
     /// Rendered image, on the autodiff graph (this is what the loss backprops through).
     pub img: Tensor<3>,
     pub num_visible: u32,
+    pub num_intersections: u32,
     /// Per-splat visibility aux — on the **inner** backend (no gradients).
     pub visible: Tensor<1>,
     /// Per-splat max screen radius aux — on the **inner** backend (no gradients).
@@ -246,7 +251,11 @@ pub struct SplatOutputDiff {
     /// the coefficients, so it feeds Adam's second moment directly.
     /// This statistic is for one render/backward; it cannot be added across
     /// renders to obtain the mean square of an accumulated SH gradient.
+    /// Compact training uses this same holder to carry the visible gradients.
     pub coeffs_grad_sq_holder: Tensor<3>,
+    /// Training-only SH gradient capture. Each global row indexes a compact
+    /// gradient row; row zero is the exact zero gradient for culled splats.
+    pub compact_sh_grad: Option<(Tensor<3>, Tensor<1, Int>)>,
 }
 
 /// Render splats on a differentiable device.
@@ -278,6 +287,24 @@ pub async fn render_splats_with_pass(
     background: Vec3,
     pass: crate::gaussian_splats::RasterPass,
 ) -> SplatOutputDiff {
+    render_splats_for_training(splats, camera, img_size, background, pass, false).await
+}
+
+/// Use compact SH gradients only when the caller consumes them explicitly.
+/// General render/backward and LOD users retain dense parameter gradients.
+pub async fn render_splats_for_training(
+    splats: Splats,
+    camera: &Camera,
+    img_size: glam::UVec2,
+    background: Vec3,
+    pass: crate::gaussian_splats::RasterPass,
+    compact_sh_grad: bool,
+) -> SplatOutputDiff {
+    let splats = if compact_sh_grad {
+        splats
+    } else {
+        splats.with_unpacked_sh()
+    };
     splats.clone().validate_values().await;
 
     let device = splats.device();
@@ -287,7 +314,7 @@ pub async fn render_splats_with_pass(
     );
 
     let refine_weight_holder = Tensor::<1>::zeros([1], &device).require_grad();
-    let coeffs_grad_sq_holder = Tensor::<3>::zeros([1, 1, 1], &device).require_grad();
+    let sh_holder = Tensor::<3>::zeros([1, 1, 1], &device).require_grad();
 
     // The 3D-filter floor is applied inside the projection kernels. It lives
     // on the inner backend and carries no gradient, so lifting it onto the
@@ -315,7 +342,8 @@ pub async fn render_splats_with_pass(
         has_min_scale,
         0.0,
         refine_weight_holder.clone().into_dispatch(),
-        coeffs_grad_sq_holder.clone().into_dispatch(),
+        sh_holder.clone().into_dispatch(),
+        compact_sh_grad,
         render_mode,
         background,
         pass,
@@ -325,11 +353,18 @@ pub async fn render_splats_with_pass(
     SplatOutputDiff {
         img: Tensor::from_dispatch(output.out_img),
         num_visible: output.aux.num_visible,
+        num_intersections: output.aux.num_intersections,
         visible: Tensor::from_dispatch(output.aux.visible).without_autodiff(),
         max_radius: Tensor::from_dispatch(output.aux.max_radius).without_autodiff(),
         opacities: Tensor::from_dispatch(output.aux.opacities).without_autodiff(),
         refine_weight_holder,
-        coeffs_grad_sq_holder,
+        coeffs_grad_sq_holder: sh_holder.clone(),
+        compact_sh_grad: compact_sh_grad.then(|| {
+            (
+                sh_holder,
+                Tensor::from_dispatch(output.compact_from_global).without_autodiff(),
+            )
+        }),
     }
 }
 
@@ -346,6 +381,7 @@ impl<B: Backend + SplatOps + SplatBwdOps, C: CheckpointStrategy> SplatOps for Au
         log_scale_offset: f32,
         refine_weight: FloatTensor<Self>,
         coeffs_grad_sq: FloatTensor<Self>,
+        compact_sh_grad: bool,
         render_mode: SplatRenderMode,
         background: Vec3,
         pass: crate::gaussian_splats::RasterPass,
@@ -377,6 +413,7 @@ impl<B: Backend + SplatOps + SplatBwdOps, C: CheckpointStrategy> SplatOps for Au
             log_scale_offset,
             refine_weight.into_primitive(),
             coeffs_grad_sq.into_primitive(),
+            compact_sh_grad,
             render_mode,
             background,
             pass,
@@ -402,6 +439,7 @@ impl<B: Backend + SplatOps + SplatBwdOps, C: CheckpointStrategy> SplatOps for Au
                     pass,
                     global_from_compact_gid: output.global_from_compact_gid.clone(),
                     compact_from_global: output.compact_from_global.clone(),
+                    compact_sh_grad,
                     background,
                     img_size,
                 };

@@ -9,7 +9,7 @@ use brush_process::create_process;
 use brush_process::message::ProcessMessage;
 use brush_process::message::TrainMessage;
 
-use clap::{Error, Parser, builder::ArgPredicate, error::ErrorKind};
+use clap::{Error, Parser, ValueEnum, builder::ArgPredicate, error::ErrorKind};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use indicatif_log_bridge::LogWrapper;
 use std::{
@@ -458,6 +458,17 @@ fn log_train_config(config: &TrainStreamConfig) {
         process.seed,
         process.eval_every,
     );
+    if train.compact_sh_gradients || train.sh_storage.use_compact() {
+        log::info!(
+            "SH optimizer: degree={} storage={} compact_gradients=true",
+            config.model_config.sh_degree,
+            train
+                .sh_storage
+                .to_possible_value()
+                .expect("selectable storage")
+                .get_name(),
+        );
+    }
     // Keep relative templates useful, without expanding private parent paths.
     let export_path = if Path::new(&process.export_path).is_absolute() {
         "<absolute directory>"

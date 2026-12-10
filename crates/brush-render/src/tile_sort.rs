@@ -210,7 +210,8 @@ async fn sort_bands(
         .expect("u32 tile histogram");
     assert_eq!(
         counts.iter().map(|&n| u64::from(n)).sum::<u64>(),
-        u64::from(pairs)
+        u64::from(pairs),
+        "tile histogram must include every projected intersection"
     );
 
     // Empty tiles have [0,0], as in get_tile_offsets. These ranges depend
@@ -289,7 +290,10 @@ async fn sort_bands(
         }
         output_offset += band.pairs;
     }
-    debug_assert_eq!(output_offset, pairs);
+    debug_assert_eq!(
+        output_offset, pairs,
+        "band output must cover all intersections"
+    );
     (final_gids, offsets)
 }
 

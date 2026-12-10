@@ -16,12 +16,14 @@ use brush_dataset::scene::SceneBatch;
 use brush_render::{
     AlphaMode,
     bounding_box::BoundingBox,
+    bwd::render_splats_for_training,
     camera::Camera,
-    gaussian_splats::{SplatRenderMode, Splats},
+    gaussian_splats::{RasterPass, SplatRenderMode, Splats},
     kernels::camera_model::CameraModel::Pinhole,
 };
 use brush_train::{config::TrainConfig, train::SplatTrainer};
 use burn::backend::ir::{BaseOperationIr, OperationIr};
+use burn::module::Module;
 use burn::tensor::{Device, TensorData};
 use burn_fusion::inspect::{FusionInspector, FusionReport};
 use burn_fusion::stream::StreamId;
@@ -147,4 +149,111 @@ async fn gradient_expansions_are_fused() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+#[tokio::test]
+async fn primary_backward_returns_visible_sh_rows_without_a_dense_sh_gradient() {
+    let device = Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+    let model = test_splats(&device, 256).valid().with_sh_degree(3).train();
+    assert!(
+        model.sh_coeffs.val().is_require_grad(),
+        "fixture SH should be a tracked leaf after the degree change"
+    );
+    let camera = test_batch(32, 32).camera;
+    let mut dense = None;
+    let mut baseline_refine = None;
+    for compact in [false, true] {
+        let output = render_splats_for_training(
+            model.clone(),
+            &camera,
+            glam::uvec2(32, 32),
+            Vec3::ZERO,
+            RasterPass::Backward,
+            compact,
+        )
+        .await;
+        let mut grads = output.img.sum().backward();
+        let refine = output.refine_weight_holder.grad_remove(&mut grads).unwrap();
+        let refine_inputs = [
+            refine
+                .into_data_async()
+                .await
+                .unwrap()
+                .try_into_vec::<f32>()
+                .unwrap(),
+            output
+                .visible
+                .into_data_async()
+                .await
+                .unwrap()
+                .try_into_vec::<f32>()
+                .unwrap(),
+            output
+                .max_radius
+                .into_data_async()
+                .await
+                .unwrap()
+                .try_into_vec::<f32>()
+                .unwrap(),
+        ];
+        if let Some(expected) = &baseline_refine {
+            let expected: &[Vec<f32>; 3] = expected;
+            for (expected, actual) in expected.iter().zip(refine_inputs.iter()) {
+                assert_eq!(expected.len(), actual.len(), "refine input row count");
+                for (a, b) in expected.iter().zip(actual) {
+                    assert!(
+                        (a - b).abs() < 1e-4 + 1e-5 * a.abs(),
+                        "refine inputs: {a} versus {b}"
+                    );
+                }
+            }
+        } else {
+            baseline_refine = Some(refine_inputs);
+        }
+        if let Some((holder, inv)) = output.compact_sh_grad {
+            assert!(
+                model.sh_coeffs.grad(&grads).is_none(),
+                "SH was expanded to the model shape"
+            );
+            let rows = holder.grad_remove(&mut grads).unwrap().without_autodiff();
+            assert!(
+                output.num_visible > 0 && output.num_visible < model.num_splats(),
+                "fixture must include both visible and culled splats"
+            );
+            assert_eq!(
+                rows.dims(),
+                [output.num_visible as usize + 1, 16, 3],
+                "SH3 VJP must contain one row per visible splat and the culled sentinel"
+            );
+            let expanded = rows
+                .select(0, inv)
+                .into_data_async()
+                .await
+                .unwrap()
+                .try_into_vec::<f32>()
+                .unwrap();
+            let baseline: Vec<f32> = dense.take().unwrap();
+            assert_eq!(
+                expanded.len(),
+                baseline.len(),
+                "full SH gradient element count"
+            );
+            for (i, (a, b)) in baseline.into_iter().zip(expanded).enumerate() {
+                // Separate raster backward launches may sum pixel atomics in different orders.
+                assert!(
+                    (a - b).abs() < 1e-4 + 1e-5 * a.abs(),
+                    "SH[{i}] dense={a} compact={b}"
+                );
+            }
+        } else {
+            let grad = model.sh_coeffs.grad(&grads).unwrap();
+            dense = Some(
+                grad.into_data_async()
+                    .await
+                    .unwrap()
+                    .try_into_vec::<f32>()
+                    .unwrap(),
+            );
+        }
+    }
 }

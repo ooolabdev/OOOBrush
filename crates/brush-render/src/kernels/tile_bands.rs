@@ -5,6 +5,8 @@ use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
 
+// CubeCL derives storage write access from the argument's mutability.
+#[allow(clippy::needless_pass_by_ref_mut)]
 #[cube(launch)]
 pub fn tile_histogram(keys: &Tensor<u32>, counts: &mut Tensor<Atomic<u32>>, len: u32) {
     let i = ABSOLUTE_POS as u32;

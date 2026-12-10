@@ -7,15 +7,53 @@ pub use crate::geometry::{
     DEPTH_DISTORTION_WEIGHT, FREE_SPACE_WEIGHT, GeometryLossWeights, ORIENTATION_WEIGHT,
 };
 
+/// Experimental storage choices for the high-order SH appearance terms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShStorage {
+    #[default]
+    Fp32,
+    Quant16,
+    #[value(name = "quant16-m8")]
+    #[serde(rename = "quant16-m8")]
+    Quant16M8,
+}
+
+impl ShStorage {
+    pub fn use_compact(self) -> bool {
+        self != Self::Fp32
+    }
+
+    pub fn quantize_momentum(self) -> bool {
+        self == Self::Quant16M8
+    }
+}
+
 #[derive(Clone, Parser, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct TrainConfig {
+    /// Update SH directly from visible gradient rows during Adam.
+    #[arg(long, help_heading = "Training options")]
+    #[serde(default)]
+    pub compact_sh_gradients: bool,
+
     /// Total number of steps to train for.
     #[arg(long, help_heading = "Training options", default_value = "30000")]
     pub total_train_iters: u32,
 
     #[arg(long, help_heading = "Training options")]
     pub render_mode: Option<SplatRenderMode>,
+
+    /// Store higher SH bands as 16-bit codes, optionally with an 8-bit first moment.
+    /// DC colour, geometry, opacity and the shared second moment retain FP32.
+    #[arg(
+        long,
+        value_enum,
+        help_heading = "Training options",
+        default_value = "fp32"
+    )]
+    #[serde(default)]
+    pub sh_storage: ShStorage,
 
     /// Start learning rate for the mean parameters.
     #[arg(long, help_heading = "Training options", default_value = "2e-5")]

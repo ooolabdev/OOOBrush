@@ -70,6 +70,49 @@ impl AdamScaled {
         }
     }
 
+    /// Adam for SH with one second moment per splat and one LR per band
+    /// coefficient. The GPU consumes the compact VJP without expanding it.
+    pub fn step_compact_sh(
+        &self,
+        lr: f64,
+        values: Tensor<3>,
+        grad: crate::compact_sh::CompactShGrad,
+        state: &mut AdamState<3>,
+        packed_first: bool,
+    ) -> Tensor<3> {
+        assert!(
+            state.reduce_moment_2,
+            "compact SH Adam expects one second moment per splat"
+        );
+        let previous = state.momentum.take();
+        let time = previous.as_ref().map_or(1, |prev| prev.time + 1);
+        let coeffs = grad.rows.dims()[1];
+        let scale = state
+            .scaling
+            .clone()
+            .unwrap_or_else(|| Tensor::ones([1, coeffs, 1], &values.device()));
+        let (values, moment_1, moment_2) = brush_render::bwd::compact_adam::step(
+            values,
+            previous.map(|m| (m.moment_1, m.moment_2)),
+            grad.rows,
+            grad.compact_from_global,
+            scale,
+            lr as f32,
+            self.beta_1,
+            self.beta_2,
+            1.0 / (1.0 - self.beta_1.powi(time as i32)),
+            1.0 / (1.0 - self.beta_2.powi(time as i32)),
+            self.epsilon,
+            packed_first,
+        );
+        state.momentum = Some(MomentumState {
+            moment_1,
+            moment_2,
+            time,
+        });
+        values
+    }
+
     /// One Adam step for a single parameter. `tensor` and `grad` live on the
     /// inner (non-autodiff) backend; `state` is updated in place.
     ///
