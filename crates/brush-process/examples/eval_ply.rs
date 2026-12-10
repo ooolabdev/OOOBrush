@@ -3,7 +3,7 @@
 
 #[cfg(not(target_family = "wasm"))]
 mod native {
-    use std::{num::NonZeroUsize, path::PathBuf, sync::Arc};
+    use std::{io::Write as _, num::NonZeroUsize, path::PathBuf, sync::Arc};
 
     use anyhow::{Context, Result, ensure};
     use brush_dataset::load_camera_dataset;
@@ -48,7 +48,7 @@ mod native {
             .await
             .context("Loading registered views")?;
         for warning in loaded.warnings {
-            eprintln!("Dataset warning: {warning}");
+            writeln!(std::io::stderr().lock(), "Dataset warning: {warning}")?;
         }
         let scene = loaded.dataset;
         let mut views = Vec::new();

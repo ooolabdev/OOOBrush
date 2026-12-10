@@ -1657,7 +1657,7 @@ mod refine_selection_tests {
                     &device,
                     optim,
                     pruned,
-                    [parent].into_iter().collect(),
+                    std::iter::once(parent).collect(),
                     record.max_screen_size,
                     2,
                     topology,
