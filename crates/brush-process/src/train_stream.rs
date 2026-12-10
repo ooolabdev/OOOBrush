@@ -636,6 +636,106 @@ fn eval_output_path(base: &Path, iter: u32, image_path: &Path) -> anyhow::Result
 mod tests {
     use super::*;
 
+    fn checkpoint_test_dir() -> std::io::Result<PathBuf> {
+        let root =
+            std::env::temp_dir().join(format!("brush-checkpoint-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&root)?;
+        Ok(root)
+    }
+
+    #[tokio::test]
+    async fn checkpoint_errors_preserve_previous_file() -> anyhow::Result<()> {
+        use std::fs;
+        use tokio::io::AsyncWriteExt;
+
+        let root = checkpoint_test_dir()?;
+        let destination = root.join("model.ply");
+        fs::write(&destination, b"original")?;
+        let permissions = fs::metadata(&destination)?.permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&destination, readonly)?;
+        // A privileged Unix test runner can legitimately write a read-only
+        // file. Match an actual, non-truncating write-open on this platform.
+        let expected_admission = fs::OpenOptions::new()
+            .write(true)
+            .open(&destination)
+            .is_ok();
+        let admission = PartialCheckpoint::create(destination.clone()).await;
+        assert_eq!(
+            admission.is_ok(),
+            expected_admission,
+            "must respect destination write access"
+        );
+        if let Ok((partial, file)) = admission {
+            drop(file);
+            drop(partial);
+        }
+        fs::set_permissions(&destination, permissions)?;
+
+        let (partial, mut file) = PartialCheckpoint::create(destination.clone()).await?;
+        file.write_all(b"incomplete").await?;
+        file.flush().await?;
+        drop(file);
+        drop(partial);
+        assert_eq!(fs::read(&destination)?, b"original");
+        assert_eq!(
+            fs::read_dir(&root)?.count(),
+            1,
+            "abandoned partial must be removed"
+        );
+
+        let (partial, file) = PartialCheckpoint::create(destination.clone()).await?;
+        drop(file);
+        fs::remove_file(&partial.temporary)?; // Force rename to fail on every platform.
+        let error = partial
+            .publish()
+            .await
+            .expect_err("missing temporary must fail publication");
+        assert!(format!("{error:#}").contains("Publishing PLY checkpoint"));
+        assert_eq!(fs::read(&destination)?, b"original");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkpoint_follows_relative_symlink_and_keeps_posix_mode() -> anyhow::Result<()> {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use tokio::io::AsyncWriteExt;
+
+        let root = checkpoint_test_dir()?;
+        let dir = root.join("data");
+        fs::create_dir(&dir)?;
+        let actual = dir.join("actual.ply");
+        let link = root.join("current.ply");
+        fs::write(&actual, b"old")?;
+        fs::set_permissions(&actual, fs::Permissions::from_mode(0o600))?;
+        symlink("data/actual.ply", &link)?;
+
+        let (partial, mut file) = PartialCheckpoint::create(link.clone()).await?;
+        assert_eq!(
+            partial.temporary.parent(),
+            Some(fs::canonicalize(&dir)?.as_path())
+        );
+        assert_eq!(
+            file.metadata().await?.permissions().mode() & 0o777,
+            0o600,
+            "staged file must be private before writing"
+        );
+        file.write_all(b"new").await?;
+        file.flush().await?;
+        drop(file);
+        assert_eq!(fs::read(&link)?, b"old");
+        partial.publish().await?;
+        assert_eq!(fs::read_link(&link)?, Path::new("data/actual.ply"));
+        assert_eq!(fs::read(&actual)?, b"new");
+        assert_eq!(fs::metadata(&actual)?.permissions().mode() & 0o777, 0o600);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn export_completion_logs_follow_io_result() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -860,26 +960,14 @@ async fn export_checkpoint(
         tokio::fs::create_dir_all(&export_path)
             .await
             .with_context(|| format!("Creating export directory {}", export_path.display()))?;
-        // Write beside the final path so a failed chunk never publishes a
-        // truncated PLY or truncates a previous checkpoint.
-        let destination = export_path.join(&export_name);
-        let temporary =
-            destination.with_extension(format!("partial-{:016x}", rand::random::<u64>()));
-        let opened = tokio::fs::File::create_new(&temporary)
-            .await
-            .context("Creating temporary checkpoint")?;
-        let mut partial = PartialCheckpoint(Some(temporary.clone()));
-        let mut file = opened;
+        let (partial, mut file) = PartialCheckpoint::create(export_path.join(&export_name)).await?;
         let written =
             brush_serde::export::write_splat_ply(&mut file, splats, up_axis, units_per_meter)
                 .await
                 .context("Serializing splat data");
         drop(file);
         written?;
-        tokio::fs::rename(temporary, &destination)
-            .await
-            .context("Publishing PLY checkpoint")?;
-        partial.0 = None;
+        partial.publish().await?;
         brush_train::vram_profile::event(&device, iter, "after-export", count);
         Ok(())
     })
@@ -887,13 +975,94 @@ async fn export_checkpoint(
 }
 
 #[cfg(not(target_family = "wasm"))]
-struct PartialCheckpoint(Option<PathBuf>);
+struct PartialCheckpoint {
+    destination: PathBuf,
+    temporary: PathBuf,
+    published: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl PartialCheckpoint {
+    async fn create(mut destination: PathBuf) -> anyhow::Result<(Self, tokio::fs::File)> {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::fs;
+
+        let existing = match fs::symlink_metadata(&destination).await {
+            Ok(meta) if meta.is_symlink() => {
+                // Stage and rename beside the resolved target, even if the link
+                // is relative or crosses filesystems. Leave the link intact.
+                destination = fs::canonicalize(&destination)
+                    .await
+                    .context("Resolving checkpoint symlink")?;
+                Some(
+                    fs::metadata(&destination)
+                        .await
+                        .context("Reading checkpoint target")?,
+                )
+            }
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err).context("Reading checkpoint destination"),
+        };
+        if let Some(meta) = &existing {
+            anyhow::ensure!(
+                meta.is_file(),
+                "Checkpoint destination must be a regular file"
+            );
+            // Atomic replacement needs write access to the directory. Preserve
+            // the old writer's requirement for write access to the file, too.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&destination)
+                .await
+                .context("Opening existing checkpoint for writing")?;
+        }
+
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        let existing_mode = existing.map(|meta| meta.permissions().mode() & 0o777);
+        #[cfg(unix)]
+        if let Some(mode) = existing_mode {
+            options.mode(mode);
+        }
+        let temporary =
+            destination.with_extension(format!("partial-{:016x}", rand::random::<u64>()));
+        let file = options
+            .open(&temporary)
+            .await
+            .context("Creating temporary checkpoint")?;
+        let partial = Self {
+            destination,
+            temporary,
+            published: false,
+        };
+        #[cfg(unix)]
+        if let Some(mode) = existing_mode {
+            // open(2) applies umask. Restore the original rwx bits before any
+            // checkpoint bytes are written. Never copy setuid/setgid bits.
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .await
+                .context("Restoring checkpoint permissions")?;
+        }
+        Ok((partial, file))
+    }
+
+    async fn publish(mut self) -> anyhow::Result<()> {
+        tokio::fs::rename(&self.temporary, &self.destination)
+            .await
+            .context("Publishing PLY checkpoint")?;
+        self.published = true;
+        Ok(())
+    }
+}
 
 #[cfg(not(target_family = "wasm"))]
 impl Drop for PartialCheckpoint {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = std::fs::remove_file(path);
+        if !self.published {
+            let _ = std::fs::remove_file(&self.temporary);
         }
     }
 }
