@@ -383,6 +383,9 @@ pub(crate) async fn train_stream(
         let diff_splats = splats.train();
         let (new_diff_splats, stats) = trainer.step(batch, diff_splats).await;
         splats = new_diff_splats.valid();
+        // valid() borrows the autodiff model. End its ownership here so
+        // pruning and splitting can actually release the old parameter rows.
+        drop(new_diff_splats);
         if first_step {
             // Host elapsed time only: do not synchronize the GPU for logging.
             log::info!(

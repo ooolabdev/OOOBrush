@@ -19,6 +19,7 @@ mod fusion;
 pub mod kernels;
 pub mod packed_sh;
 pub mod refine_mask;
+pub mod row_copy;
 pub mod render_aux;
 pub mod shaders;
 
