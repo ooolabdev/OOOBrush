@@ -86,7 +86,8 @@ impl AdamScaled {
         );
         let previous = state.momentum.take();
         let time = previous.as_ref().map_or(1, |prev| prev.time + 1);
-        let coeffs = grad.rows.dims()[1];
+        let [_, width, channels] = values.dims();
+        let coeffs = brush_render::packed_sh::coeffs_in_value_row(width, channels);
         let scale = state
             .scaling
             .clone()

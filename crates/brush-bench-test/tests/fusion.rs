@@ -222,11 +222,10 @@ async fn primary_backward_returns_visible_sh_rows_without_a_dense_sh_gradient() 
             );
             assert_eq!(
                 rows.dims(),
-                [output.num_visible as usize + 1, 16, 3],
-                "SH3 VJP must contain one row per visible splat and the culled sentinel"
+                [output.num_visible as usize + 1, 2, 3],
+                "factorized SH3 VJP stores six floats per visible splat and the culled sentinel"
             );
-            let expanded = rows
-                .select(0, inv)
+            let expanded = brush_render::bwd::compact_adam::expand_rows(rows.select(0, inv), 16)
                 .into_data_async()
                 .await
                 .unwrap()

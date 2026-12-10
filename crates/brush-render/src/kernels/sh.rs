@@ -283,24 +283,16 @@ pub fn sh_color_viewdir_vjp(
     Vec3A::new(gx, gy, gz)
 }
 
-/// VJP of `sh_coeffs_to_color`. Writes the gradient w.r.t. each
-/// coefficient to `v_coeffs` at offset `coeff_base`. Higher-degree slots
-/// are left untouched (the host pre-zeroes the buffer). `degree` is
-/// `#[comptime]`; see `sh_coeffs_to_color` for the rationale.
+/// Evaluate the basis using exactly the same polynomials for the renderer VJP
+/// and the training optimizer's factorized coefficient gradients.
 #[cube]
-pub fn sh_coeffs_to_color_vjp(
-    v_coeffs: &mut Tensor<f32>,
-    coeff_base: u32,
-    #[comptime] degree: u32,
-    v: Vec3A,
-    vc: Vec3A,
-) {
-    write_coeff(v_coeffs, coeff_base, vc.scale(SH_C0));
+pub(crate) fn sh_basis(basis: &mut Array<f32>, #[comptime] degree: u32, v: Vec3A) {
+    basis[0usize] = SH_C0;
     if comptime![degree >= 1u32] {
         let f0a = 0.488_602_5f32;
-        write_coeff(v_coeffs, coeff_base + 3u32, vc.scale(-f0a * v.y()));
-        write_coeff(v_coeffs, coeff_base + 6u32, vc.scale(f0a * v.z()));
-        write_coeff(v_coeffs, coeff_base + 9u32, vc.scale(-f0a * v.x()));
+        basis[1usize] = -f0a * v.y();
+        basis[2usize] = f0a * v.z();
+        basis[3usize] = -f0a * v.x();
         if comptime![degree >= 2u32] {
             let z2 = v.z() * v.z();
             let f0b = -1.092_548_5f32 * v.z();
@@ -312,11 +304,11 @@ pub fn sh_coeffs_to_color_vjp(
             let p_sh6 = 0.946_174_7f32 * z2 - 0.315_391_57f32;
             let p_sh7 = f0b * v.x();
             let p_sh8 = f1a * fc1;
-            write_coeff(v_coeffs, coeff_base + 12u32, vc.scale(p_sh4));
-            write_coeff(v_coeffs, coeff_base + 15u32, vc.scale(p_sh5));
-            write_coeff(v_coeffs, coeff_base + 18u32, vc.scale(p_sh6));
-            write_coeff(v_coeffs, coeff_base + 21u32, vc.scale(p_sh7));
-            write_coeff(v_coeffs, coeff_base + 24u32, vc.scale(p_sh8));
+            basis[4usize] = p_sh4;
+            basis[5usize] = p_sh5;
+            basis[6usize] = p_sh6;
+            basis[7usize] = p_sh7;
+            basis[8usize] = p_sh8;
             if comptime![degree >= 3u32] {
                 let f0c = -2.285_229f32 * z2 + 0.457_045_8f32;
                 let f1b = 1.445_305_7f32 * v.z();
@@ -330,13 +322,13 @@ pub fn sh_coeffs_to_color_vjp(
                 let p_sh13 = f0c * v.x();
                 let p_sh14 = f1b * fc1;
                 let p_sh15 = f2a * fc2;
-                write_coeff(v_coeffs, coeff_base + 27u32, vc.scale(p_sh9));
-                write_coeff(v_coeffs, coeff_base + 30u32, vc.scale(p_sh10));
-                write_coeff(v_coeffs, coeff_base + 33u32, vc.scale(p_sh11));
-                write_coeff(v_coeffs, coeff_base + 36u32, vc.scale(p_sh12));
-                write_coeff(v_coeffs, coeff_base + 39u32, vc.scale(p_sh13));
-                write_coeff(v_coeffs, coeff_base + 42u32, vc.scale(p_sh14));
-                write_coeff(v_coeffs, coeff_base + 45u32, vc.scale(p_sh15));
+                basis[9usize] = p_sh9;
+                basis[10usize] = p_sh10;
+                basis[11usize] = p_sh11;
+                basis[12usize] = p_sh12;
+                basis[13usize] = p_sh13;
+                basis[14usize] = p_sh14;
+                basis[15usize] = p_sh15;
                 if comptime![degree >= 4u32] {
                     let f0d = v.z() * (-4.683_326f32 * z2 + 2.007_139_6f32);
                     let f1c = 3.311_611_4f32 * z2 - 0.473_087_35f32;
@@ -353,17 +345,34 @@ pub fn sh_coeffs_to_color_vjp(
                     let p_sh22 = f1c * fc1;
                     let p_sh23 = f2b * fc2;
                     let p_sh24 = f3a * fc3;
-                    write_coeff(v_coeffs, coeff_base + 48u32, vc.scale(p_sh16));
-                    write_coeff(v_coeffs, coeff_base + 51u32, vc.scale(p_sh17));
-                    write_coeff(v_coeffs, coeff_base + 54u32, vc.scale(p_sh18));
-                    write_coeff(v_coeffs, coeff_base + 57u32, vc.scale(p_sh19));
-                    write_coeff(v_coeffs, coeff_base + 60u32, vc.scale(p_sh20));
-                    write_coeff(v_coeffs, coeff_base + 63u32, vc.scale(p_sh21));
-                    write_coeff(v_coeffs, coeff_base + 66u32, vc.scale(p_sh22));
-                    write_coeff(v_coeffs, coeff_base + 69u32, vc.scale(p_sh23));
-                    write_coeff(v_coeffs, coeff_base + 72u32, vc.scale(p_sh24));
+                    basis[16usize] = p_sh16;
+                    basis[17usize] = p_sh17;
+                    basis[18usize] = p_sh18;
+                    basis[19usize] = p_sh19;
+                    basis[20usize] = p_sh20;
+                    basis[21usize] = p_sh21;
+                    basis[22usize] = p_sh22;
+                    basis[23usize] = p_sh23;
+                    basis[24usize] = p_sh24;
                 }
             }
         }
+    }
+}
+
+/// Generic backward still writes one RGB gradient per logical coefficient.
+#[cube]
+pub fn sh_coeffs_to_color_vjp(
+    v_coeffs: &mut Tensor<f32>,
+    coeff_base: u32,
+    #[comptime] degree: u32,
+    v: Vec3A,
+    vc: Vec3A,
+) {
+    let mut basis = Array::<f32>::new(comptime![num_sh_coeffs(degree) as usize]);
+    sh_basis(&mut basis, degree, v);
+    #[unroll]
+    for k in 0u32..comptime![num_sh_coeffs(degree)] {
+        write_coeff(v_coeffs, coeff_base + 3u32 * k, vc.scale(basis[k as usize]));
     }
 }

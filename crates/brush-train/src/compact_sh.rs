@@ -1,5 +1,5 @@
 use crate::adam_scaled::{AdamScaled, AdamState, MomentumState};
-use brush_render::packed_sh::{decode, encode, storage_width};
+use brush_render::packed_sh::{coeffs_in_value_row, decode, encode, storage_width};
 use burn::tensor::{Int, Tensor, s};
 
 /// Compact rows from the primary image VJP. Row zero contains zeros, so
@@ -24,7 +24,8 @@ impl CompactShGrad {
         }
         // A separate regularizer can contribute an arbitrary dense SH gradient.
         // Bound its temporary gather by bytes even at SH4.
-        let bytes_per_row = self.rows.dims()[1] * 3 * size_of::<f32>();
+        let [_, width, channels] = values.dims();
+        let bytes_per_row = coeffs_in_value_row(width, channels) * 3 * size_of::<f32>();
         let rows_per_block = ((4 << 20) / bytes_per_row).max(1);
         self.step_blocks(
             adam,
@@ -48,9 +49,9 @@ impl CompactShGrad {
         rows_per_block: usize,
         quantize_momentum: bool,
     ) -> Tensor<3> {
-        let n = values.dims()[0];
-        let coeffs = self.rows.dims()[1];
-        let packed_values = values.dims()[2] == 1;
+        let [n, width, channels] = values.dims();
+        let coeffs = coeffs_in_value_row(width, channels);
+        let packed_values = channels == 1;
         let packed_momentum = quantize_momentum && coeffs > 1;
         assert_eq!(
             self.compact_from_global.dims(),
@@ -72,7 +73,10 @@ impl CompactShGrad {
         for start in (0..n).step_by(rows_per_block) {
             let end = (start + rows_per_block).min(n);
             let ids = self.compact_from_global.clone().slice(s![start..end]);
-            let mut grad = self.rows.clone().select(0, ids);
+            let mut grad = brush_render::bwd::compact_adam::expand_rows(
+                self.rows.clone().select(0, ids),
+                coeffs,
+            );
             // A future regularizer can add a gradient directly to the model's
             // SH parameter. Combine it before computing the row mean-square.
             if let Some(extra) = extra_grad {

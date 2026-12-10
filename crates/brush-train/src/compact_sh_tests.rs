@@ -2,6 +2,33 @@ use crate::adam_scaled::{AdamScaled, AdamState};
 use crate::compact_sh::CompactShGrad;
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
+/// At the poles only order zero survives. Its value follows directly from
+/// the normalization of the real spherical harmonics, independently of the
+/// renderer's polynomial implementation.
+fn polar_rows(device: &Device, coeffs: usize) -> (Tensor<3>, Tensor<3>) {
+    let mut logical = vec![0f32; 3 * coeffs * 3];
+    let mut factors = vec![0f32; 3 * 6];
+    for (row, color, z) in [
+        (1, [0.013, 0.119, -0.057], 1f32),
+        (2, [-0.127, 0.033, 0.071], -1f32),
+    ] {
+        factors[row * 6..row * 6 + 3].copy_from_slice(&color);
+        factors[row * 6 + 5] = z;
+        for band in 0..coeffs.isqrt() {
+            let k = band * (band + 1);
+            let y =
+                ((2 * band + 1) as f32 / (4. * std::f32::consts::PI)).sqrt() * z.powi(band as i32);
+            for (c, value) in color.into_iter().enumerate() {
+                logical[(row * coeffs + k) * 3 + c] = value * y;
+            }
+        }
+    }
+    (
+        Tensor::from_data(TensorData::new(factors, [3, 2, 3]), device),
+        Tensor::from_data(TensorData::new(logical, [3, coeffs, 3]), device),
+    )
+}
+
 async fn compare(expected: &Tensor<3>, actual: &Tensor<3>, label: &str) {
     assert_eq!(expected.dims(), actual.dims(), "{label} shape");
     let read = async |tensor: Tensor<3>| {
@@ -24,7 +51,14 @@ async fn compact_sh_matches_multi_step_dense_adam() {
     let device = Device::from(brush_cube::test_helpers::test_device().await);
     let adam = AdamScaled::new(1e-15);
     let n = 5;
-    for coeffs in [1, 16] {
+    for (coeffs, factorized) in [
+        (1, false),
+        (16, false),
+        (4, true),
+        (9, true),
+        (16, true),
+        (25, true),
+    ] {
         let channels = coeffs * 3;
         let scales = (0..coeffs)
             .map(|j| if j == 0 { 1f32 } else { 0.1 })
@@ -43,11 +77,17 @@ async fn compact_sh_matches_multi_step_dense_adam() {
             .enumerate()
         {
             let ids = Tensor::<1, Int>::from_data(TensorData::new(ids.to_vec(), [n]), &device);
-            let mut visible_rows = vec![0f32; channels];
-            visible_rows.extend((0..channels * 2).map(|c| (c as f32 % 7. - 3.) * 0.017));
-            let rows = Tensor::from_data(TensorData::new(visible_rows, [3, coeffs, 3]), &device);
+            let (rows, reference_rows) = if factorized {
+                polar_rows(&device, coeffs)
+            } else {
+                let mut visible_rows = vec![0f32; channels];
+                visible_rows.extend((0..channels * 2).map(|c| (c as f32 % 7. - 3.) * 0.017));
+                let rows =
+                    Tensor::from_data(TensorData::new(visible_rows, [3, coeffs, 3]), &device);
+                (rows.clone(), rows)
+            };
             let extra = (i == 2).then(|| Tensor::full([n, coeffs, 3], 0.011, &device));
-            let grad = rows.clone().select(0, ids.clone());
+            let grad = reference_rows.select(0, ids.clone());
             let grad = if let Some(extra) = &extra {
                 grad + extra.clone()
             } else {
@@ -132,9 +172,7 @@ async fn packed_sh_direct_adam_matches_block_update() {
         let mut ref_state = direct_state.clone();
         for ids in [[1, 2, 0, 1, 0], [0; 5], [0, 2, 1, 0, 1]] {
             let inv = Tensor::<1, Int>::from_data(TensorData::new(ids.to_vec(), [n]), &device);
-            let mut data = vec![0f32; k * 3];
-            data.extend((0..k * 6).map(|i| (i as f32 % 9. - 4.) * 0.033));
-            let grad = Tensor::from_data(TensorData::new(data, [3, k, 3]), &device);
+            let (grad, _) = polar_rows(&device, k);
             direct_v = CompactShGrad {
                 rows: grad.clone(),
                 compact_from_global: inv.clone(),

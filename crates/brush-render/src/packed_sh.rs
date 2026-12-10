@@ -241,6 +241,7 @@ pub mod kernels {
         #[comptime] coeffs: u32,
         #[comptime] initialized: bool,
         #[comptime] packed_m1: bool,
+        #[comptime] factorized: bool,
     ) {
         let row = ABSOLUTE_POS as u32;
         if row as usize >= values.shape(0) {
@@ -254,10 +255,15 @@ pub mod kernels {
             } else {
                 channels
             }];
-        let gbase = inv[row as usize] * channels;
+        let source = crate::bwd::compact_adam::kernels::gradient_row(
+            grad,
+            inv[row as usize],
+            coeffs,
+            factorized,
+        );
         let mut square_sum = 0.0f32;
         for c in 0u32..channels {
-            let g = grad[(gbase + c) as usize];
+            let g = crate::bwd::compact_adam::kernels::gradient_at(&source, c, coeffs, factorized);
             square_sum += g * g;
         }
         let mut prev_v = 0.0f32;
@@ -283,7 +289,7 @@ pub mod kernels {
                     prev_m = m1[(mbase + c) as usize];
                 }
             }
-            let g = grad[(gbase + c) as usize];
+            let g = crate::bwd::compact_adam::kernels::gradient_at(&source, c, coeffs, factorized);
             let m = prev_m * beta1 + g * (1.0f32 - beta1);
             let update = (m * corr1) / denom * (scales[(c / 3u32) as usize] * lr);
             let value = read_in_place(values, base, c, 16u32) - update;

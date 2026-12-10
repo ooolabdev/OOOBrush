@@ -82,6 +82,7 @@ mod bwd_ops {
             project_uniforms: ProjectUniforms,
             render_mode: SplatRenderMode,
             v_combined: FloatTensor<Self>,
+            compact_sh_grad: bool,
         ) -> SplatGrads<Self>;
     }
 }
@@ -99,13 +100,22 @@ fn project_bwd_metadata(
     project_uniforms: &ProjectUniforms,
     _render_mode: &SplatRenderMode,
     _v_combined: &TensorSpec,
+    compact_sh_grad: &bool,
 ) -> SplatGradsMetadata {
     let rows = project_uniforms.num_visible as usize + 1;
     let coeffs = sh_coeffs_for_degree(project_uniforms.sh_degree) as usize;
     let f32_spec = |shape: Shape| TensorSpec::new(shape, DType::F32);
     SplatGradsMetadata {
         v_transforms: f32_spec(Shape::new([rows, 10])),
-        v_coeffs: f32_spec(Shape::new([rows, coeffs, 3])),
+        v_coeffs: f32_spec(Shape::new([
+            rows,
+            if *compact_sh_grad {
+                coeffs.min(2)
+            } else {
+                coeffs
+            },
+            3,
+        ])),
         v_raw_opac: f32_spec(Shape::new([rows])),
         v_refine_weight: f32_spec(Shape::new([rows])),
     }
@@ -187,6 +197,7 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
             state.project_uniforms,
             state.render_mode,
             v_combined,
+            state.compact_sh_grad,
         );
 
         // Row zero is the gradient of every culled splat. The generic path
@@ -253,8 +264,9 @@ pub struct SplatOutputDiff {
     /// renders to obtain the mean square of an accumulated SH gradient.
     /// Compact training uses this same holder to carry the visible gradients.
     pub coeffs_grad_sq_holder: Tensor<3>,
-    /// Training-only SH gradient capture. Each global row indexes a compact
-    /// gradient row; row zero is the exact zero gradient for culled splats.
+    /// Training-only SH gradient capture. SH0 carries its RGB coefficient
+    /// gradient. Higher degrees carry the RGB cotangent and normalized world
+    /// view direction. The inverse maps culled splats to zero row 0.
     pub compact_sh_grad: Option<(Tensor<3>, Tensor<1, Int>)>,
 }
 
