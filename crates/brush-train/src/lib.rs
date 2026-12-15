@@ -5,8 +5,12 @@ pub mod eval;
 pub mod lod;
 pub mod msg;
 pub mod train;
+pub mod vram_profile;
 
 mod adam_scaled;
+mod compact_sh;
+#[cfg(test)]
+mod compact_sh_tests;
 mod geometry;
 mod multinomial;
 mod quat_vec;

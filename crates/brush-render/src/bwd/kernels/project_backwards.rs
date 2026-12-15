@@ -105,14 +105,14 @@ fn write_zero_row(
     v_raw_opac: &mut Tensor<f32>,
     v_refine_weight: &mut Tensor<f32>,
     row: u32,
-    #[comptime] sh_degree: u32,
+    #[comptime] sh_channels: u32,
 ) {
     let vbase = (row * 10u32) as usize;
-    let coeff_base = row * comptime![num_sh_coeffs(sh_degree) * 3u32];
+    let coeff_base = row * sh_channels;
     for k in 0u32..10u32 {
         v_transforms[vbase + k as usize] = 0.0f32;
     }
-    for k in 0u32..comptime![num_sh_coeffs(sh_degree) * 3u32] {
+    for k in 0u32..sh_channels {
         v_coeffs[(coeff_base + k) as usize] = 0.0f32;
     }
     v_raw_opac[row as usize] = 0.0f32;
@@ -123,7 +123,7 @@ fn write_zero_row(
 /// gather through `compact_from_global`, visible splat `compact_gid` owns row
 /// `compact_gid + 1`. Every row is written, so the buffers need no fill.
 #[cube(launch)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub fn project_backwards_kernel(
     transforms: &Tensor<f32>,
     sh_coeffs: &Tensor<f32>,
@@ -139,10 +139,17 @@ pub fn project_backwards_kernel(
     #[comptime] mip_splatting: bool,
     #[comptime] has_min_scale: bool,
     #[comptime] sh_degree: u32,
+    #[comptime] sh_packed: bool,
+    #[comptime] factorized: bool,
     #[comptime] camera_model: CameraModel,
     #[comptime] geometry_channels: u32,
 ) {
     let row = ABSOLUTE_POS as u32;
+    let sh_channels = comptime![if factorized {
+        6u32
+    } else {
+        num_sh_coeffs(sh_degree) * 3u32
+    }];
     if row > u.num_visible {
         terminate!();
     }
@@ -153,7 +160,7 @@ pub fn project_backwards_kernel(
             v_raw_opac,
             v_refine_weight,
             row,
-            sh_degree,
+            sh_channels,
         );
         terminate!();
     }
@@ -206,12 +213,12 @@ pub fn project_backwards_kernel(
             v_raw_opac,
             v_refine_weight,
             row,
-            sh_degree,
+            sh_channels,
         );
         terminate!();
     }
     let vbase = (row * 10u32) as usize;
-    let coeff_out_base = row * comptime![num_sh_coeffs(sh_degree) * 3u32];
+    let coeff_out_base = row * sh_channels;
 
     let tbase = (global_gid * 10u32) as usize;
     let mean = Vec3A::new(
@@ -234,10 +241,32 @@ pub fn project_backwards_kernel(
     let u_world = mean.sub(u.camera_pos());
     let u_len = u_world.length();
     let v = u_world.scale(1.0f32 / u_len);
-    let coeff_base = global_gid * comptime![num_sh_coeffs(sh_degree) * 3u32];
+    let channels = comptime![num_sh_coeffs(sh_degree) * 3u32];
+    let row_stride = comptime![if sh_packed {
+        4 + (channels - 3).div_ceil(2)
+    } else {
+        channels
+    }];
     let v_color = Vec3A::new(v_color_r, v_color_g, v_color_b);
-    sh_coeffs_to_color_vjp(v_coeffs, coeff_out_base, sh_degree, v, v_color);
-    let v_v_sh = sh_color_viewdir_vjp(sh_coeffs, coeff_base, sh_degree, v, v_color);
+    if comptime![factorized] {
+        let base = coeff_out_base as usize;
+        v_coeffs[base] = v_color_r;
+        v_coeffs[base + 1] = v_color_g;
+        v_coeffs[base + 2] = v_color_b;
+        v_coeffs[base + 3] = v.x();
+        v_coeffs[base + 4] = v.y();
+        v_coeffs[base + 5] = v.z();
+    } else {
+        sh_coeffs_to_color_vjp(v_coeffs, coeff_out_base, sh_degree, v, v_color);
+    }
+    let v_v_sh = sh_color_viewdir_vjp(
+        sh_coeffs,
+        global_gid * row_stride,
+        sh_degree,
+        sh_packed,
+        v,
+        v_color,
+    );
     let v_dot_vv = v.dot(v_v_sh);
     let v_mean_from_sh = v_v_sh.sub(v.scale(v_dot_vv)).scale(1.0f32 / u_len);
 

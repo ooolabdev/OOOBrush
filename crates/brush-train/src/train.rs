@@ -2,6 +2,7 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 use crate::{
     adam_scaled::{AdamScaled, AdamState},
+    compact_sh::CompactShGrad,
     config::{GeometryLossWeights, TrainConfig},
     geometry::GeometryStep,
     msg::{RefineStats, TrainStepStats},
@@ -12,7 +13,7 @@ use crate::{
 };
 use brush_dataset::scene::SceneBatch;
 use brush_loss::{ImageLossConfig, image_loss, image_loss_foreground};
-use brush_render::bwd::render_splats_with_pass;
+use brush_render::bwd::render_splats_for_training;
 use brush_render::gaussian_splats::Splats;
 use brush_render::{AlphaMode, bounding_box::BoundingBox, sh::sh_coeffs_for_degree};
 use burn::{
@@ -223,7 +224,14 @@ impl SplatTrainer {
     }
 
     pub async fn step(&mut self, batch: SceneBatch, splats: Splats) -> (Splats, TrainStepStats) {
-        let mut splats = splats;
+        let update_sh = splats.sh_coeffs.val().is_require_grad();
+        let mut splats = if !update_sh {
+            splats
+        } else if self.config.sh_storage.use_compact() {
+            splats.with_packed_sh()
+        } else {
+            splats.with_unpacked_sh()
+        };
 
         // Track max SH degree from the first splats we see.
         if self.step_count == 0 {
@@ -285,18 +293,20 @@ impl SplatTrainer {
             refine_weight,
             max_radius,
             coeffs_grad_sq,
+            compact_sh,
         ) = {
             // The splats already carry their 3D-filter floor (set at refine);
             // the render path folds it in. Optimizer/refine work on raw params.
             let render_input = splats.clone();
             let geometry =
                 GeometryStep::new(self.geometry_weights, self.step_count, &batch.geometry);
-            let diff_out = render_splats_with_pass(
+            let diff_out = render_splats_for_training(
                 render_input,
                 &camera,
                 img_size,
                 background,
                 geometry.raster_pass(),
+                self.config.compact_sh_gradients || self.config.sh_storage.use_compact(),
             )
             .instrument(trace_span!("Forward"))
             .await;
@@ -378,7 +388,28 @@ impl SplatTrainer {
             // Strip the autodiff graph off the loss so consumers can read the
             // scalar later without keeping the backward pass alive.
             let loss_inner = loss.clone().inner();
+            if crate::vram_profile::enabled(self.step_count) {
+                log::info!(
+                    "Training projection: iteration={} splats={} visible={} intersections={}",
+                    self.step_count,
+                    splats.num_splats(),
+                    diff_out.num_visible,
+                    diff_out.num_intersections
+                );
+            }
+            crate::vram_profile::sample(
+                &device,
+                self.step_count,
+                "before-backward",
+                splats.num_splats(),
+            );
             let mut grads = splats.bwd_validate(loss).await;
+            crate::vram_profile::sample(
+                &device,
+                self.step_count,
+                "after-backward",
+                splats.num_splats(),
+            );
 
             let refine_weight = refine_weight_holder
                 .grad_remove(&mut grads)
@@ -386,10 +417,34 @@ impl SplatTrainer {
                 .without_autodiff();
             // Reduced in the backward off the compact rows, so the dense SH
             // gradient never gets squared just to be summed away.
-            let coeffs_grad_sq = diff_out
-                .coeffs_grad_sq_holder
-                .grad_remove(&mut grads)
-                .map(Tensor::without_autodiff);
+            let (coeffs_grad_sq, compact_sh) = if let Some((holder, compact_from_global)) =
+                diff_out.compact_sh_grad
+            {
+                let rows = holder
+                    .grad_remove(&mut grads)
+                    .expect("compact SH gradient missing from primary backward")
+                    .without_autodiff();
+                #[cfg(any(test, feature = "debug-validation"))]
+                if brush_render::validation::enabled() {
+                    brush_render::validation::validate_gradient(rows.clone(), "compact_sh_coeffs")
+                        .await;
+                }
+                (
+                    None,
+                    Some(CompactShGrad {
+                        rows,
+                        compact_from_global,
+                    }),
+                )
+            } else {
+                (
+                    diff_out
+                        .coeffs_grad_sq_holder
+                        .grad_remove(&mut grads)
+                        .map(Tensor::without_autodiff),
+                    None,
+                )
+            };
 
             (
                 grads,
@@ -400,6 +455,7 @@ impl SplatTrainer {
                 refine_weight,
                 max_radius,
                 coeffs_grad_sq,
+                compact_sh,
             )
         };
 
@@ -430,6 +486,7 @@ impl SplatTrainer {
 
         optimizer.transforms.scaling = Some(lr_scaling);
 
+        crate::vram_profile::sample(&device, self.step_count, "before-adam", splats.num_splats());
         splats = trace_span!("Optimizer step").in_scope(|| {
             splats.transforms = trace_span!("Transforms step").in_scope(|| {
                 step_param(
@@ -442,6 +499,23 @@ impl SplatTrainer {
                 )
             });
             splats.sh_coeffs = trace_span!("SH Coeffs step").in_scope(|| {
+                if let Some(compact) = compact_sh {
+                    if !update_sh {
+                        return splats.sh_coeffs;
+                    }
+                    return splats.sh_coeffs.map(|t| {
+                        let extra = t.grad_remove(&mut grads).map(Tensor::without_autodiff);
+                        let values = compact.step(
+                            &optimizer.adam,
+                            self.config.lr_coeffs_dc,
+                            t.inner(),
+                            extra.as_ref(),
+                            &mut optimizer.sh_coeffs,
+                            self.config.sh_storage.quantize_momentum(),
+                        );
+                        Tensor::from_inner(values).require_grad()
+                    });
+                }
                 step_param(
                     &optimizer.adam,
                     self.config.lr_coeffs_dc,
@@ -463,6 +537,7 @@ impl SplatTrainer {
             });
             splats
         });
+        crate::vram_profile::sample(&device, self.step_count, "after-adam", splats.num_splats());
 
         trace_span!("Housekeeping").in_scope(|| {
             // Refine state accumulates on the inner (non-autodiff) device.
@@ -524,6 +599,14 @@ impl SplatTrainer {
         mut report: impl FnMut(u32, Option<u32>),
     ) -> (Splats, RefineStats) {
         let progress = iter as f32 / self.config.total_train_iters.max(1) as f32;
+        let compact = self.config.compact_sh_gradients || self.config.sh_storage.use_compact();
+        if compact {
+            // A high-visibility backward can leave several GiB of idle sort
+            // and gradient pages. Refinement needs different allocation sizes.
+            let device = splats.device();
+            device.memory_cleanup();
+            crate::vram_profile::event(&device, iter + 1, "refine-cleanup", splats.num_splats());
+        }
         // Refine manipulates the canonical (un-floored) params, so bake the
         // current 3D-filter floor into them first — split/clone/prune then see
         // the splat's true scales with no double-apply. A freshly recomputed
@@ -544,6 +627,13 @@ impl SplatTrainer {
             .optim
             .take()
             .expect("Can only refine after optimizer is initialized");
+        let before_prune = TopologyRows::for_rows(
+            &device,
+            &splats,
+            &optim,
+            compact,
+            splats.num_splats() as usize,
+        );
         let alpha_mask = splats.opacities().lower_elem(MIN_OPACITY);
         let scales = splats.scales();
 
@@ -552,7 +642,6 @@ impl SplatTrainer {
         // smallest axis, so there's no correct min-scale threshold — the
         // non-finite check below still removes actually-degenerate splats.
         let scale_big = scales
-            .clone()
             .greater_elem(max_allowed_bounds)
             .any_dim(1)
             .squeeze_dim(1);
@@ -571,10 +660,15 @@ impl SplatTrainer {
         fn row_non_finite(t: &Tensor<2>) -> Tensor<1, Bool> {
             t.clone().is_finite().bool_not().any_dim(1).squeeze_dim(1)
         }
-        let transforms_bad = row_non_finite(&splats.transforms.val());
-        let sh_bad = row_non_finite(&splats.sh_coeffs.val().flatten(1, 2));
-        let opac_bad = row_non_finite(&splats.raw_opacities.val().unsqueeze_dim(1));
-        let non_finite_mask = transforms_bad.bool_or(sh_bad).bool_or(opac_bad);
+        let non_finite_mask =
+            if self.config.compact_sh_gradients || self.config.sh_storage.use_compact() {
+                brush_render::refine_mask::non_finite_rows(&splats)
+            } else {
+                let transforms_bad = row_non_finite(&splats.transforms.val());
+                let sh_bad = row_non_finite(&splats.sh_coeffs.val().flatten(1, 2));
+                let opac_bad = row_non_finite(&splats.raw_opacities.val().unsqueeze_dim(1));
+                transforms_bad.bool_or(sh_bad).bool_or(opac_bad)
+            };
         let num_pruned_non_finite = non_finite_mask
             .clone()
             .int()
@@ -588,8 +682,16 @@ impl SplatTrainer {
             .bool_or(bound_mask)
             .bool_or(non_finite_mask);
 
-        let (mut splats, refiner, pruned_count) =
-            prune_points(splats, &mut optim, refiner, prune_mask).await;
+        let (mut splats, refiner, pruned_count) = prune_points(
+            splats,
+            &mut optim,
+            refiner,
+            prune_mask,
+            compact,
+            before_prune,
+        )
+        .await;
+        crate::vram_profile::event(&device, iter + 1, "after-prune", splats.num_splats());
         if pruned_count > 0 {
             report(splats.num_splats(), None);
         }
@@ -616,7 +718,19 @@ impl SplatTrainer {
         // shrink the children down to `split_at_screen_size` on screen — see
         // `refine_splats`. Capped by the remaining `max_splats` budget.
         let pre_oversized = split_inds.len();
-        if self.config.split_at_screen_size > 0.0 {
+        let room_after_replacements = self
+            .config
+            .max_splats
+            .saturating_sub(splats.num_splats().saturating_add(split_inds.len() as u32));
+        if self.config.split_at_screen_size > 0.0 && room_after_replacements > 0 && compact {
+            collect_oversized_rows(
+                &refiner,
+                self.config.split_at_screen_size,
+                &mut split_inds,
+                room_after_replacements as usize,
+            )
+            .await;
+        } else if self.config.split_at_screen_size > 0.0 && room_after_replacements > 0 {
             let oversized = refiner.above_screen_size(self.config.split_at_screen_size);
             let oversized_inds = oversized.argwhere_async().await;
             if oversized_inds.dims()[0] > 0 {
@@ -627,10 +741,7 @@ impl SplatTrainer {
                     .expect("Failed to get oversized indices")
                     .try_into_vec::<i32>()
                     .expect("Failed to read oversized indices");
-                let mut budget = self
-                    .config
-                    .max_splats
-                    .saturating_sub(splats.num_splats() + split_inds.len() as u32);
+                let mut budget = room_after_replacements;
                 for ind in oversized_inds {
                     if budget == 0 {
                         break;
@@ -644,7 +755,14 @@ impl SplatTrainer {
         let num_split_oversized = (split_inds.len() - pre_oversized) as u32;
 
         let pre_high_grad = split_inds.len();
-        if iter >= self.config.growth_start_iter && iter < self.config.growth_stop_iter {
+        let headroom = self
+            .config
+            .max_splats
+            .saturating_sub(splats.num_splats().saturating_add(split_inds.len() as u32));
+        if headroom > 0
+            && iter >= self.config.growth_start_iter
+            && iter < self.config.growth_stop_iter
+        {
             let above_threshold = refiner.above_threshold(self.config.growth_grad_threshold);
 
             let threshold_count = above_threshold
@@ -663,8 +781,6 @@ impl SplatTrainer {
             // Saturating — cur_splats can exceed max_splats if the scene
             // was loaded above cap, and the u32 underflow would request
             // ~4B new splats.
-            let cur_splats = splats.num_splats() + split_inds.len() as u32;
-            let headroom = self.config.max_splats.saturating_sub(cur_splats);
             let grow_count = sample_high_grad.min(headroom);
 
             // If still growing, sample from indices which are over the threshold.
@@ -683,14 +799,40 @@ impl SplatTrainer {
 
         let num_split_high_grad = (split_inds.len() - pre_high_grad) as u32;
         let refine_count = split_inds.len();
+        let topology = TopologyRows::for_rows(
+            &device,
+            &splats,
+            &optim,
+            compact,
+            splats.num_splats() as usize + refine_count,
+        );
         // Per-splat max on-screen extent, used by `refine_splats` to cap the
         // split shrink so oversized splats' children land at `split_at_screen_size`.
-        let screen_sizes = refiner.max_screen_size.clone();
+        let screen_sizes = refiner.max_screen_size;
+        drop((refiner.vis_weight, refiner.refine_weight_norm));
         if refine_count > 0 {
             let current = splats.num_splats();
+            if topology.0.is_some() {
+                topology.finish();
+                crate::vram_profile::event(&device, iter + 1, "before-topology-split", current);
+            }
             report(current, Some(current + refine_count as u32));
         }
-        splats = self.refine_splats(&device, optim, splats, split_inds, screen_sizes, iter);
+        splats = self.refine_splats(
+            &device,
+            optim,
+            splats,
+            split_inds,
+            screen_sizes,
+            iter,
+            topology,
+        );
+        if refine_count > 0 {
+            // The split's temporary parent/child tensors have dropped. Release
+            // their pages before the bounds readback requests a staging buffer.
+            topology.finish();
+        }
+        crate::vram_profile::event(&device, iter + 1, "after-split", splats.num_splats());
         if refine_count > 0 {
             report(splats.num_splats(), None);
         }
@@ -737,6 +879,7 @@ impl SplatTrainer {
         split_inds: HashSet<i32>,
         screen_sizes: Tensor<1>,
         iter: u32,
+        topology: TopologyRows<'_>,
     ) -> Splats {
         let refine_count = split_inds.len();
 
@@ -814,6 +957,7 @@ impl SplatTrainer {
             splats.raw_opacities = splats
                 .raw_opacities
                 .map(|m| m.select_assign(0, refine_inds.clone(), new_raw_opac.clone(), Assign));
+            topology.finish();
 
             // Child sits at parent_mean + samples (parent moves to
             // parent_mean - samples) — anti-correlated, centroid-preserving.
@@ -828,26 +972,12 @@ impl SplatTrainer {
             splats = map_splats_and_opt(
                 splats,
                 &mut optim,
-                |x| Tensor::cat(vec![x, new_transforms], 0),
-                |x| Tensor::cat(vec![x, cur_sh_coeffs], 0),
-                |x| Tensor::cat(vec![x, new_raw_opac], 0),
-                |x: Tensor<2>| {
-                    let d1 = x.dims()[1];
-                    let zeros = Tensor::zeros([refine_count, d1], &opt_device);
-                    let x = x.select_assign(0, opt_inds.clone(), zeros.clone(), Assign);
-                    Tensor::cat(vec![x, zeros], 0)
-                },
-                |x: Tensor<3>| {
-                    let [_, d1, d2] = x.dims();
-                    let zeros = Tensor::zeros([refine_count, d1, d2], &opt_device);
-                    let x = x.select_assign(0, opt_inds.clone(), zeros.clone(), Assign);
-                    Tensor::cat(vec![x, zeros], 0)
-                },
-                |x: Tensor<1>| {
-                    let zeros = Tensor::zeros([refine_count], &opt_device);
-                    let x = x.select_assign(0, opt_inds.clone(), zeros.clone(), Assign);
-                    Tensor::cat(vec![x, zeros], 0)
-                },
+                |x| topology.append(x, new_transforms),
+                |x| topology.append(x, cur_sh_coeffs),
+                |x| topology.append(x, new_raw_opac),
+                |x| topology.append_reset_momentum(x, &opt_inds),
+                |x| topology.append_reset_momentum(x, &opt_inds),
+                |x| topology.append_reset_momentum(x, &opt_inds),
             );
         }
 
@@ -860,9 +990,95 @@ impl SplatTrainer {
             let new_opac = sigmoid(f) - minus_opac;
             inv_sigmoid(new_opac.clamp(1e-12, 1.0 - 1e-12))
         });
+        if refine_count > 0 && topology.0.is_some() {
+            // A failed kernel is attached to its destination in CubeCL. A
+            // device-wide sync alone would allow the count to advance even
+            // when this last, lazy opacity update had failed.
+            brush_render::row_copy::check(&splats.raw_opacities.val());
+        }
 
         self.optim = Some(optim);
         splats
+    }
+}
+
+/// For large native compact models, the largest old and new row buffers must
+/// overlap briefly. Complete each replacement before another tensor competes
+/// for its obsolete allocation. Small and ordinary runs keep their fused ops.
+#[derive(Clone, Copy)]
+struct TopologyRows<'a>(Option<&'a Device>);
+
+impl<'a> TopologyRows<'a> {
+    fn for_rows(
+        device: &'a Device,
+        splats: &Splats,
+        optim: &SplatOptim,
+        compact: bool,
+        rows: usize,
+    ) -> Self {
+        if !compact || cfg!(target_family = "wasm") {
+            return Self(None);
+        }
+        // SH3 quant16 has 27 physical f32 words per row (~512 MiB at 5M
+        // rows). Quant16 with an FP32 first moment hits this threshold sooner.
+        const SERIAL_BYTES: usize = 512 * 1024 * 1024;
+        let sh_words = splats.sh_coeffs.dims()[1..].iter().product::<usize>();
+        let transform_words = splats.transforms.dims()[1];
+        let moment_words = optim
+            .sh_coeffs
+            .momentum
+            .as_ref()
+            .map_or(0, |m| m.moment_1.dims()[1..].iter().product::<usize>());
+        let bytes = sh_words
+            .max(transform_words)
+            .max(moment_words)
+            .saturating_mul(rows)
+            .saturating_mul(size_of::<f32>());
+        Self((bytes >= SERIAL_BYTES).then_some(device))
+    }
+
+    fn finish(self) {
+        if let Some(device) = self.0 {
+            device
+                .sync()
+                .expect("Completing a large topology replacement");
+            device.memory_cleanup();
+        }
+    }
+
+    fn select<const D: usize>(self, source: Tensor<D>, indices: &Tensor<1, Int>) -> Tensor<D> {
+        let Some(device) = self.0 else {
+            return source.select(0, indices.clone());
+        };
+        let next = brush_render::row_copy::select(source, indices.clone());
+        device.memory_cleanup();
+        next
+    }
+
+    fn append<const D: usize>(self, source: Tensor<D>, tail: Tensor<D>) -> Tensor<D> {
+        let Some(device) = self.0 else {
+            return Tensor::cat(vec![source, tail], 0);
+        };
+        let next = brush_render::row_copy::append(source, tail);
+        device.memory_cleanup();
+        next
+    }
+
+    fn append_reset_momentum<const D: usize>(
+        self,
+        source: Tensor<D>,
+        parents: &Tensor<1, Int>,
+    ) -> Tensor<D> {
+        let Some(device) = self.0 else {
+            let mut shape = source.dims();
+            shape[0] = parents.dims()[0];
+            let zeros = Tensor::zeros(shape, &source.device());
+            let updated = source.select_assign(0, parents.clone(), zeros.clone(), Assign);
+            return Tensor::cat(vec![updated, zeros], 0);
+        };
+        let next = brush_render::row_copy::append_with_parent_reset(source, parents.clone());
+        device.memory_cleanup();
+        next
     }
 }
 
@@ -886,6 +1102,66 @@ fn map_splats_and_opt(
     splats
 }
 
+fn collect_mask_hits(
+    selected: &mut HashSet<i32>,
+    flags: &TensorData,
+    offset: usize,
+    target: usize,
+) {
+    for (i, hit) in flags.iter::<bool>().enumerate() {
+        if selected.len() == target {
+            break;
+        }
+        if hit {
+            selected.insert((offset + i) as i32);
+        }
+    }
+}
+
+async fn collect_oversized_rows(
+    record: &RefineRecord,
+    threshold: f32,
+    selected: &mut HashSet<i32>,
+    budget: usize,
+) {
+    // The original argwhere returns row indices in ascending order. Stop as
+    // soon as that same prefix fills the budget, including preselected rows.
+    const ROWS: usize = 256 * 1024;
+    let n = record.max_screen_size.dims()[0];
+    let target = selected.len() + budget;
+    for start in (0..n).step_by(ROWS) {
+        if selected.len() == target {
+            break;
+        }
+        let end = (start + ROWS).min(n);
+        let size = record.max_screen_size.clone().slice(s![start..end]);
+        let vis = record.vis_weight.clone().slice(s![start..end]);
+        let flags = size.greater_elem(threshold).bool_and(vis.greater_elem(0.0));
+        let data = flags
+            .into_data_async()
+            .await
+            .expect("Failed to read oversized mask");
+        collect_mask_hits(selected, &data, start, target);
+    }
+}
+
+/// None means no topology change. Only allocate the keep indices when a row
+/// actually gets pruned; GPU argwhere on WGPU otherwise round-trips all N
+/// kept row indices via the generic Burn host fallback.
+fn compact_keep_indices(mask: &TensorData, n: usize) -> Option<Vec<i32>> {
+    let removed = mask.iter::<bool>().filter(|prune| *prune).count();
+    if removed == 0 {
+        return None;
+    }
+    let mut keep = Vec::with_capacity(n - removed);
+    keep.extend(
+        mask.iter::<bool>()
+            .enumerate()
+            .filter_map(|(i, prune)| (!prune).then_some(i as i32)),
+    );
+    Some(keep)
+}
+
 // Prunes points based on the given mask.
 //
 // Args:
@@ -895,6 +1171,8 @@ async fn prune_points(
     optim: &mut SplatOptim,
     mut refiner: RefineRecord,
     prune: Tensor<1, Bool>,
+    compact: bool,
+    topology: TopologyRows<'_>,
 ) -> (Splats, RefineRecord, u32) {
     assert_eq!(
         prune.dims()[0] as u32,
@@ -902,12 +1180,28 @@ async fn prune_points(
         "Prune mask must have same number of elements as splats"
     );
 
-    let prune_count = prune.dims()[0];
-    if prune_count == 0 {
+    let n = prune.dims()[0];
+    if n == 0 {
         return (splats, refiner, 0);
     }
 
-    let valid_inds = prune.bool_not().argwhere_async().await;
+    let valid_inds: Tensor<1, Int> = if compact {
+        let mask = prune
+            .into_data_async()
+            .await
+            .expect("Failed to read prune mask");
+        let Some(keep) = compact_keep_indices(&mask, n) else {
+            return (splats, refiner, 0);
+        };
+        if keep.is_empty() {
+            log::warn!("Trying to create empty splat!");
+            return (splats, refiner, 0);
+        }
+        let len = keep.len();
+        Tensor::from_data(TensorData::new(keep, [len]), &splats.device())
+    } else {
+        prune.bool_not().argwhere_async().await.squeeze_dim(1)
+    };
 
     if valid_inds.dims()[0] == 0 {
         log::warn!("Trying to create empty splat!");
@@ -917,19 +1211,27 @@ async fn prune_points(
     let start_splats = splats.num_splats();
     let new_points = valid_inds.dims()[0] as u32;
     if new_points < start_splats {
-        let valid_inds = valid_inds.squeeze_dim(1);
         let inner_valid_inds = valid_inds.clone().without_autodiff();
         splats = map_splats_and_opt(
             splats,
             optim,
-            |x| x.select(0, valid_inds.clone()),
-            |x| x.select(0, valid_inds.clone()),
-            |x| x.select(0, valid_inds.clone()),
-            |x| x.select(0, valid_inds.clone()),
-            |x| x.select(0, valid_inds.clone()),
-            |x| x.select(0, valid_inds.clone()),
+            |x| topology.select(x, &valid_inds),
+            |x| topology.select(x, &valid_inds),
+            |x| topology.select(x, &valid_inds),
+            |x| topology.select(x, &valid_inds),
+            |x| topology.select(x, &valid_inds),
+            |x| topology.select(x, &valid_inds),
         );
-        refiner = refiner.keep(inner_valid_inds);
+        refiner = if topology.0.is_some() {
+            RefineRecord {
+                refine_weight_norm: topology.select(refiner.refine_weight_norm, &inner_valid_inds),
+                vis_weight: topology.select(refiner.vis_weight, &inner_valid_inds),
+                max_screen_size: topology.select(refiner.max_screen_size, &inner_valid_inds),
+            }
+        } else {
+            refiner.keep(inner_valid_inds)
+        };
+        topology.finish();
     }
     (splats, refiner, start_splats - new_points)
 }
@@ -957,6 +1259,7 @@ mod foreground_tests {
     use super::*;
     use brush_dataset::foreground::ForegroundValidity;
     use brush_render::{camera::Camera, gaussian_splats::SplatRenderMode};
+    use burn::module::Module;
     use glam::{Quat, Vec3};
 
     #[tokio::test]
@@ -1054,6 +1357,7 @@ mod foreground_tests {
         type StepOutput = (f32, Vec<f32>, Vec<f32>, Vec<f32>);
         async fn run(trainer: &mut SplatTrainer, batch: SceneBatch, splats: Splats) -> StepOutput {
             let (model, stats) = trainer.step(batch, splats).await;
+            let model = model.with_unpacked_sh();
             let loss = stats.loss.into_scalar_async::<f32>().await.unwrap();
             let transforms = model
                 .transforms
@@ -1111,6 +1415,274 @@ mod foreground_tests {
             assert_equivalent(has_alpha, "same ignored source", &a, &repeat);
             let b = run(&mut b, batch(has_alpha, 255), splats.clone()).await;
             assert_equivalent(has_alpha, "changed ignored source", &a, &b);
+        }
+
+        // Exercise the compact optimization with all three geometric terms
+        // already active and with independent RGBA/foreground supervision.
+        let degree_three = splats.valid().with_sh_degree(3).train();
+        assert!(
+            degree_three.sh_coeffs.val().is_require_grad(),
+            "fixture should train SH after the degree change"
+        );
+        use crate::config::ShStorage;
+        let mut dense = None;
+        for sh_storage in [ShStorage::Fp32, ShStorage::Quant16, ShStorage::Quant16M8] {
+            let mut reference = None;
+            for (compact_sh_gradients, ignored) in [(false, 0), (true, 0), (true, 255)] {
+                if sh_storage.use_compact() && !compact_sh_gradients {
+                    continue;
+                }
+                let config = TrainConfig {
+                    compact_sh_gradients,
+                    sh_storage,
+                    ..cfg.clone()
+                };
+                let mut trainer = SplatTrainer::new_seeded(&config, &device, bounds, 73);
+                trainer.step_count = 1000;
+                let mut input = batch(true, ignored);
+                let gh = h / brush_dataset::scene::GEOMETRY_STRIDE;
+                let gw = w / brush_dataset::scene::GEOMETRY_STRIDE;
+                input.geometry = brush_dataset::scene::GeometryMaps {
+                    depth: Some(TensorData::new(vec![2f32; gh * gw], [gh, gw])),
+                    normals: Some(TensorData::new(
+                        [0f32, 0., -1.].repeat(gh * gw),
+                        [gh, gw, 3],
+                    )),
+                    free_space: Some((
+                        [1., 1.7, 2.4],
+                        TensorData::new(vec![2f32; gh * gw], [gh, gw]),
+                    )),
+                };
+                let actual = run(&mut trainer, input, degree_three.clone()).await;
+                if !compact_sh_gradients {
+                    assert!(
+                        actual.3.chunks_exact(48).any(|s| (s[0] - 0.1).abs() > 1e-6),
+                        "the reference optimizer should update a visible DC coefficient"
+                    );
+                    dense = Some(actual);
+                } else {
+                    if sh_storage == ShStorage::Fp32 {
+                        assert_equivalent(
+                            true,
+                            "compact SH3 versus dense",
+                            dense.as_ref().unwrap(),
+                            &actual,
+                        );
+                    }
+                    if let Some(reference) = &reference {
+                        assert_equivalent(
+                            true,
+                            "active geometry changed ignored source",
+                            reference,
+                            &actual,
+                        );
+                    } else {
+                        reference = Some(actual);
+                    }
+                }
+            }
+            let config = TrainConfig {
+                compact_sh_gradients: true,
+                sh_storage,
+                ..cfg.clone()
+            };
+            let mut trainer = SplatTrainer::new_seeded(&config, &device, bounds, 73);
+            let (mut model, _) = trainer.step(batch(true, 0), degree_three.clone()).await;
+            let old_sh = model.sh_coeffs.val().into_data_async().await.unwrap();
+            async fn sh_state(trainer: &SplatTrainer) -> (usize, TensorData, TensorData) {
+                let m = trainer
+                    .optim
+                    .as_ref()
+                    .unwrap()
+                    .sh_coeffs
+                    .momentum
+                    .as_ref()
+                    .unwrap();
+                (
+                    m.time,
+                    m.moment_1.clone().into_data_async().await.unwrap(),
+                    m.moment_2.clone().into_data_async().await.unwrap(),
+                )
+            }
+            let old_state = sh_state(&trainer).await;
+            model.sh_coeffs = model.sh_coeffs.set_require_grad(false);
+            let (model, _) = trainer.step(batch(true, 0), model.valid().train()).await;
+            assert_eq!(
+                old_state,
+                sh_state(&trainer).await,
+                "frozen SH must preserve both moments and Adam's clock"
+            );
+            assert_eq!(
+                old_sh,
+                model.sh_coeffs.val().into_data_async().await.unwrap(),
+                "frozen SH storage must be unchanged"
+            );
+            assert!(
+                !model
+                    .with_unpacked_sh()
+                    .valid()
+                    .train()
+                    .sh_coeffs
+                    .val()
+                    .is_require_grad(),
+                "conversion and the next training step must preserve the frozen setting"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod refine_selection_tests {
+    use super::*;
+
+    #[test]
+    fn compact_prune_keeps_order_and_skips_identity_indices() {
+        let keep = |mask: [bool; 4]| compact_keep_indices(&TensorData::from(mask), mask.len());
+        assert_eq!(keep([false; 4]), None);
+        assert_eq!(keep([true; 4]), Some(vec![]));
+        assert_eq!(keep([true, false, true, false]), Some(vec![1, 3]));
+    }
+
+    #[test]
+    fn oversized_rows_fill_budget_in_order_across_chunks_with_duplicates() {
+        let mut selected = HashSet::new();
+        selected.insert(1);
+        selected.insert(3);
+        collect_mask_hits(&mut selected, &TensorData::from([false, true, true]), 0, 4);
+        collect_mask_hits(
+            &mut selected,
+            &TensorData::from([true, false, true, true]),
+            3,
+            4,
+        );
+        collect_mask_hits(&mut selected, &TensorData::from([true]), 7, 4);
+        assert_eq!(selected, [1, 2, 3, 5].into_iter().collect());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn serial_topology_matches_two_prunes_and_splits_with_packed_moments() {
+        use crate::adam_scaled::MomentumState;
+        use brush_render::gaussian_splats::SplatRenderMode;
+        use burn::module::Module;
+        use glam::Vec3;
+
+        fn state<const D: usize>(
+            device: &Device,
+            first: [usize; D],
+            second: [usize; D],
+        ) -> AdamState<D> {
+            let numbered = |shape: [usize; D]| {
+                let v = (1..=shape.iter().product::<usize>())
+                    .map(|i| i as f32)
+                    .collect();
+                Tensor::from_data(TensorData::new(v, shape), device)
+            };
+            let mut state = AdamState::new(None, first != second);
+            state.momentum = Some(MomentumState {
+                moment_1: numbered(first),
+                moment_2: numbered(second),
+                time: 7,
+            });
+            state
+        }
+
+        async fn check_state<const D: usize>(state: AdamState<D>) {
+            let m = state.momentum.unwrap();
+            assert_eq!(m.time, 7);
+            for tensor in [m.moment_1, m.moment_2] {
+                let dims = tensor.dims();
+                assert_eq!(dims[0], 5);
+                let width = dims[1..].iter().product::<usize>();
+                // After both rounds, original rows 2 and 4 survive unchanged
+                // in slots 1 and 2. Other rows are split parents or children.
+                let expected = [None, Some(2), Some(4), None, None]
+                    .into_iter()
+                    .flat_map(|row| {
+                        (0..width)
+                            .map(move |lane| row.map_or(0.0, |i| (i * width + lane + 1) as f32))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    tensor
+                        .into_data_async()
+                        .await
+                        .unwrap()
+                        .try_into_vec::<f32>()
+                        .unwrap(),
+                    expected
+                );
+            }
+        }
+
+        let device = Device::from(brush_cube::test_helpers::test_device().await);
+        let mut original = Splats::from_raw(
+            (0..15).map(|k| k as f32 / 8.).collect(),
+            [1., 0., 0., 0.].repeat(5),
+            [-1., -2., -3.].repeat(5),
+            (1..=240).map(|k| k as f32 / 256.).collect(),
+            vec![0.1; 5],
+            SplatRenderMode::Default,
+            &device,
+        )
+        .with_packed_sh_degree(3);
+        original.sh_coeffs = original.sh_coeffs.set_require_grad(false);
+        let mut results = Vec::new();
+        for serial in [false, true] {
+            let topology = TopologyRows(serial.then_some(&device));
+            let mut splats = original.clone();
+            let mut optim = SplatOptim {
+                adam: AdamScaled::new(1e-15),
+                transforms: state(&device, [5, 10], [5, 10]),
+                sh_coeffs: state(&device, [5, 16, 1], [5, 1, 1]),
+                opacities: state(&device, [5], [5]),
+            };
+            let bounds = BoundingBox::from_min_max(Vec3::ZERO, Vec3::splat(2.0));
+            let mut trainer = SplatTrainer::new(&TrainConfig::default(), &device, bounds);
+            for (drop_row, parent) in [(1, 2), (2, 0)] {
+                let mut mask = [false; 5];
+                mask[drop_row] = true;
+                let record = RefineRecord::new(5, &device);
+                let (pruned, record, removed) = prune_points(
+                    splats,
+                    &mut optim,
+                    record,
+                    Tensor::from_data(TensorData::from(mask), &device),
+                    serial,
+                    topology,
+                )
+                .await;
+                assert_eq!(removed, 1);
+                splats = trainer.refine_splats(
+                    &device,
+                    optim,
+                    pruned,
+                    std::iter::once(parent).collect(),
+                    record.max_screen_size,
+                    2,
+                    topology,
+                );
+                optim = trainer.optim.take().unwrap();
+            }
+            assert_eq!(splats.sh_coeffs.id, original.sh_coeffs.id);
+            assert!(!splats.clone().train().sh_coeffs.val().is_require_grad());
+            check_state(optim.transforms).await;
+            check_state(optim.sh_coeffs).await;
+            check_state(optim.opacities).await;
+            results.push((
+                splats.transforms.val().into_data_async().await.unwrap(),
+                splats.raw_opacities.val().into_data_async().await.unwrap(),
+                splats.sh_coeffs.val().into_data_async().await.unwrap(),
+            ));
+        }
+        let (new_t, new_o, new_sh) = results.pop().unwrap();
+        let (old_t, old_o, old_sh) = results.pop().unwrap();
+        assert_eq!(new_sh, old_sh, "physical SH words");
+        for (actual, expected) in [(new_t, old_t), (new_o, old_o)] {
+            assert_eq!(actual.shape, expected.shape);
+            for (a, b) in actual.iter::<f32>().zip(expected.iter::<f32>()) {
+                assert!((a - b).abs() < 1e-6, "changed split parameter {a} vs {b}");
+            }
         }
     }
 }

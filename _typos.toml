@@ -4,3 +4,6 @@ flate = "flate"
 lod = "lod"
 Lod = "Lod"
 ba = "ba"
+
+[default.extend-identifiers]
+PNGs = "PNGs"

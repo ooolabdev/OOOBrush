@@ -5,7 +5,10 @@
 //! so `impl SplatOps for Autodiff<..>` must be visible from the crate that
 //! defines `SplatOps`.
 pub mod burn_glue;
+pub mod compact_adam;
 mod kernels;
 mod render_bwd;
 
-pub use burn_glue::{SplatOutputDiff, render_splats, render_splats_with_pass};
+pub use burn_glue::{
+    SplatOutputDiff, render_splats, render_splats_for_training, render_splats_with_pass,
+};

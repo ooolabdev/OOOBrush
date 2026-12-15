@@ -17,4 +17,5 @@ pub mod project_forward;
 pub mod project_visible;
 pub mod rasterize;
 pub mod sh;
+pub(crate) mod tile_bands;
 pub mod types;

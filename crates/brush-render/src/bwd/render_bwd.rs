@@ -117,6 +117,7 @@ impl SplatBwdOps for CubeBackend {
         project_uniforms: ProjectUniforms,
         render_mode: SplatRenderMode,
         v_combined: FloatTensor<Self>,
+        compact_sh_grad: bool,
     ) -> SplatGrads<Self> {
         let _span = tracing::trace_span!("project_bwd").entered();
 
@@ -124,6 +125,7 @@ impl SplatBwdOps for CubeBackend {
         // stamp the weight onto the uniforms here rather than in the forward.
         let transforms = into_contiguous(transforms);
         let sh_coeffs = into_contiguous(sh_coeffs);
+        let sh_packed = sh_coeffs.shape()[2] == 1;
         let raw_opac = into_contiguous(raw_opac);
         let min_scale = into_contiguous(min_scale);
 
@@ -138,7 +140,12 @@ impl SplatBwdOps for CubeBackend {
         let rows = project_uniforms.num_visible as usize + 1;
         let coeffs = sh_coeffs_for_degree(project_uniforms.sh_degree) as usize;
         let v_transforms = create_tensor([rows, 10], &device, DType::F32);
-        let v_coeffs = create_tensor([rows, coeffs, 3], &device, DType::F32);
+        let factorized = compact_sh_grad && coeffs > 1;
+        let v_coeffs = create_tensor(
+            [rows, if factorized { 2 } else { coeffs }, 3],
+            &device,
+            DType::F32,
+        );
         let v_raw_opac = create_tensor([rows], &device, DType::F32);
         let v_refine_weight = create_tensor([rows], &device, DType::F32);
 
@@ -164,6 +171,8 @@ impl SplatBwdOps for CubeBackend {
                 mip_splat,
                 has_min_scale,
                 project_uniforms.sh_degree,
+                sh_packed,
+                factorized,
                 project_uniforms.camera_model,
                 geometry_channels as u32,
             );

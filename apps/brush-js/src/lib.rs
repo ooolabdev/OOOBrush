@@ -212,7 +212,7 @@ impl BrushSplats {
     pub fn buffers(&self) -> Option<BrushSplatBuffers> {
         Some(BrushSplatBuffers {
             transforms: tensor_buffer_js(self.inner.transforms.val())?,
-            sh_coeffs: tensor_buffer_js(self.inner.sh_coeffs.val())?,
+            sh_coeffs: tensor_buffer_js(self.inner.clone().with_unpacked_sh().sh_coeffs.val())?,
             raw_opacities: tensor_buffer_js(self.inner.raw_opacities.val())?,
         })
     }

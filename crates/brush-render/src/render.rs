@@ -4,7 +4,6 @@ use crate::{
     camera::Camera,
     dim_check::DimCheck,
     gaussian_splats::{RasterPass, SplatRenderMode},
-    get_tile_offset::{CHECKS_PER_ITER, get_tile_offsets},
     kernels,
     render_aux::RenderOutput,
     sh::sh_degree_from_coeffs,
@@ -47,6 +46,7 @@ impl SplatOps for CubeBackend {
         log_scale_offset: f32,
         _refine_weight: FloatTensor<Self>,
         _coeffs_grad_sq: FloatTensor<Self>,
+        _compact_sh_grad: bool,
         render_mode: SplatRenderMode,
         background: Vec3,
         pass: RasterPass,
@@ -65,11 +65,20 @@ impl SplatOps for CubeBackend {
 
         DimCheck::new()
             .check_dims("transforms", &transforms, &["D".into(), 10.into()])
-            .check_dims("sh_coeffs", &sh_coeffs, &["D".into(), "C".into(), 3.into()])
+            .check_dims(
+                "sh_coeffs",
+                &sh_coeffs,
+                &["D".into(), "C".into(), "*".into()],
+            )
             .check_dims("raw_opacities", &raw_opacities, &["D".into()]);
 
         let total_splats = transforms.shape()[0] as u32;
-        let sh_degree = sh_degree_from_coeffs(sh_coeffs.shape()[1] as u32);
+        let channels = sh_coeffs.shape()[2];
+        let sh_packed = channels == 1;
+        let sh_degree = sh_degree_from_coeffs(crate::packed_sh::coeffs_in_value_row(
+            sh_coeffs.shape()[1],
+            channels,
+        ) as u32);
         let mip_splat = matches!(render_mode, SplatRenderMode::Mip);
 
         // Cull splats beyond the lens' diagonal fov with some margin, but never
@@ -239,53 +248,22 @@ impl SplatOps for CubeBackend {
                 has_min_scale,
                 bwd_info,
                 sh_degree,
+                sh_packed,
                 camera.camera_model,
                 geometry_channels as u32,
             );
         });
         let num_tiles = tile_bounds.x * tile_bounds.y;
-        let buffer_size = (num_intersections as usize).max(1);
-        let tile_id_from_isect = create_tensor([buffer_size], &device, DType::U32);
-        let compact_gid_from_isect = create_tensor([buffer_size], &device, DType::U32);
-        tracing::trace_span!("MapGaussiansToIntersect").in_scope(|| {
-            let cube_dim = CubeDim::new_1d(kernels::map_gaussians::WG_SIZE);
-            kernels::map_gaussians::map_gaussians_to_intersect_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(&client, num_visible as usize, cube_dim),
-                cube_dim,
-                projected_splats.clone().into_tensor_arg(),
-                cum_tiles_hit.clone().into_tensor_arg(),
-                tile_id_from_isect.clone().into_tensor_arg(),
-                compact_gid_from_isect.clone().into_tensor_arg(),
-                project_uniforms.tile_bounds[0],
-                project_uniforms.tile_bounds[1],
-                num_visible,
-            );
-        });
-        let bits = u32::BITS - num_tiles.leading_zeros();
-        let (tile_id_from_isect, compact_gid_from_isect) = tracing::trace_span!("Tile sort")
-            .in_scope(|| radix_argsort(tile_id_from_isect, compact_gid_from_isect, bits));
-        let cube_dim = CubeDim::new_1d(256);
-        let tile_offsets = Self::int_zeros(
-            [tile_bounds.y as usize, tile_bounds.x as usize, 2].into(),
-            &device,
-            IntDType::U32,
-        );
-        tracing::trace_span!("GetTileOffsets").in_scope(|| {
-            get_tile_offsets::launch(
-                &client,
-                calculate_cube_count_elemwise(
-                    &client,
-                    num_intersections as usize,
-                    CubeDim::new_1d(cube_dim.x * CHECKS_PER_ITER),
-                ),
-                cube_dim,
-                num_intersections,
-                num_tiles,
-                tile_id_from_isect.into_tensor_arg(),
-                tile_offsets.clone().into_tensor_arg(),
-            );
-        });
+        let (compact_gid_from_isect, tile_offsets) = crate::tile_sort::sort_tiles(
+            &projected_splats,
+            cum_tiles_hit,
+            tile_bounds,
+            total_splats,
+            num_visible,
+            num_intersections,
+            crate::tile_sort::configured_budget(),
+        )
+        .await;
         let out_dim = if bwd_info { 4 + geometry_channels } else { 1 };
         let out_img = create_tensor(
             [img_size.y as usize, img_size.x as usize, out_dim],

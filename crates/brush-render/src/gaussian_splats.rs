@@ -160,6 +160,9 @@ impl Splats {
 
     /// Set the SH degree of this splat to be equal to `sh_degree`
     pub fn with_sh_degree(mut self, sh_degree: u32) -> Self {
+        if self.sh_coeffs.dims()[2] == 1 {
+            return self.with_packed_sh_degree(sh_degree);
+        }
         let n_coeffs = sh_coeffs_for_degree(sh_degree) as usize;
         let n = self.num_splats() as usize;
 
@@ -177,6 +180,73 @@ impl Splats {
             .detach()
         });
         self
+    }
+
+    /// Change physical storage on the inner backend and preserve both the
+    /// configured training state and the current tensor's leaf tracking.
+    fn map_sh_storage(mut self, map: impl FnOnce(Tensor<3>) -> Tensor<3>) -> Self {
+        self.sh_coeffs = self.sh_coeffs.map(|source| {
+            let active = source.is_require_grad();
+            let value =
+                crate::burn_glue::match_backend(map(source.clone().without_autodiff()), &source);
+            if active { value.require_grad() } else { value }
+        });
+        self
+    }
+
+    /// Start the compact trainer with one canonical 16-bit high-order colour store.
+    pub fn with_packed_sh(self) -> Self {
+        let [_, k, channels] = self.sh_coeffs.dims();
+        if channels == 3 && k > 1 {
+            return self.map_sh_storage(|s| crate::packed_sh::encode(s, 16));
+        }
+        self
+    }
+
+    /// Prepare a packed model at the requested degree, including SH0 inputs.
+    pub fn with_packed_sh_degree(self, degree: u32) -> Self {
+        let [_, width, channels] = self.sh_coeffs.dims();
+        let coeffs = sh_coeffs_for_degree(degree) as usize;
+        if channels == 1 && crate::packed_sh::coeffs_in_value_row(width, channels) == coeffs {
+            return self;
+        }
+        if coeffs == 1 {
+            self.map_sh_storage(|s| {
+                let [n, _, channels] = s.dims();
+                if channels == 1 {
+                    s.slice(s![.., 0..3, ..]).reshape([n, 1, 3])
+                } else {
+                    s.slice(s![.., 0..1, ..])
+                }
+            })
+        } else {
+            // A PLY point cloud usually supplies only DC. Enlarge its logical
+            // degree while writing directly to the compact destination.
+            self.with_unpacked_sh()
+                .map_sh_storage(|s| crate::packed_sh::encode_at_degree(s, coeffs))
+        }
+    }
+
+    /// Dense logical coefficients, e.g. for a consumer requiring gradients on
+    /// the full parameter. Ordinary FP32 models keep their existing tensor.
+    pub fn with_unpacked_sh(self) -> Self {
+        let [_, width, channels] = self.sh_coeffs.dims();
+        if channels == 1 {
+            let k = crate::packed_sh::coeffs_in_value_row(width, channels);
+            return self.map_sh_storage(|s| crate::packed_sh::decode(s, k, 16));
+        }
+        self
+    }
+
+    /// DC colour always occupies the first three FP32 elements of a row.
+    pub fn sh_dc(&self) -> Tensor<3> {
+        let sh = self.sh_coeffs.val();
+        if sh.dims()[2] == 1 {
+            let n = sh.dims()[0];
+            sh.slice(s![.., 0..3, ..]).reshape([n, 1, 3])
+        } else {
+            sh.slice(s![.., 0..1, ..])
+        }
     }
 
     pub fn from_tensor_data(
@@ -300,8 +370,8 @@ impl Splats {
     }
 
     pub fn sh_degree(&self) -> u32 {
-        let [_, n_coeffs, _] = self.sh_coeffs.dims();
-        sh_degree_from_coeffs(n_coeffs as u32)
+        let [_, width, channels] = self.sh_coeffs.dims();
+        sh_degree_from_coeffs(crate::packed_sh::coeffs_in_value_row(width, channels) as u32)
     }
 
     pub fn device(&self) -> Device {
@@ -329,7 +399,13 @@ impl Splats {
             let scales = self.scales();
             validate_tensor_val(scales.clone(), "scales", Some(1e-20), Some(10000.0)).await;
             // Validate SH coefficients
-            validate_tensor_val(self.sh_coeffs.val(), "sh_coeffs", Some(-5.0), Some(5.0)).await;
+            validate_tensor_val(
+                self.clone().with_unpacked_sh().sh_coeffs.val(),
+                "sh_coeffs",
+                Some(-5.0),
+                Some(5.0),
+            )
+            .await;
             // Validate pre-activation opacity (raw_opacity) and post-activation opacity
             validate_tensor_val(
                 self.raw_opacities.val(),
@@ -359,7 +435,7 @@ impl Splats {
                 "Inconsistent number of splats in opacity"
             );
             let [n_sh, _, sh_dims] = self.sh_coeffs.dims();
-            assert_eq!(sh_dims, 3, "SH coeffs must have 3 color channels");
+            assert!(matches!(sh_dims, 1 | 3), "Invalid SH row layout");
             assert_eq!(
                 n_sh, num_splats as usize,
                 "Inconsistent number of splats in SH coeffs"
@@ -456,6 +532,7 @@ pub async fn render_splats(
         // throwaway scalars the concrete backends ignore.
         Tensor::<1>::zeros([1], &render_device).into_dispatch(),
         Tensor::<1>::zeros([1], &render_device).into_dispatch(),
+        false,
         render_mode,
         background,
         pass,

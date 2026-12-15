@@ -20,7 +20,7 @@ mod visualize_tools_impl {
     use brush_train::eval::EvalSample;
     use brush_train::msg::{RefineStats, TrainStepStats};
     use burn::tensor::ElementConversion;
-    use burn::tensor::{DType, TensorData, s};
+    use burn::tensor::{DType, TensorData};
 
     use anyhow::Result;
 
@@ -115,7 +115,7 @@ mod visualize_tools_impl {
                     .try_into_vec::<f32>()?;
                 let means = means.chunks(3).map(|c| glam::vec3(c[0], c[1], c[2]));
 
-                let base_rgb = splats.sh_coeffs.val().slice(s![.., 0..1]) * SH_C0 + 0.5;
+                let base_rgb = splats.sh_dc() * SH_C0 + 0.5;
 
                 let transparency = splats.opacities();
 
@@ -450,6 +450,10 @@ mod visualize_tools_impl {
         /// - spindle = `s_max` / `s_med` ("needle-likeness", higher = worse)
         /// - flatness = `s_med` / `s_min` ("pancake-likeness", high = 2D surface, usually ok)
         pub async fn log_splat_distribution_stats(&self, iter: u32, splats: Splats) -> Result<()> {
+            // Building these percentiles downloads every scale and opacity.
+            if !self.rec.is_enabled() && !log::log_enabled!(log::Level::Info) {
+                return Ok(());
+            }
             let scales_data = splats
                 .scales()
                 .into_data_async()

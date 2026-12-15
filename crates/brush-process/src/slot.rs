@@ -50,6 +50,14 @@ impl<T: Send + Sync + 'static> SlotSender<T> {
     /// Replace value at `index`. If `index == len()` the value is
     /// appended. Panics if `index > len()`.
     pub fn set(&self, index: usize, value: T) {
+        if self.tx.is_closed() {
+            // A preview can be closed after the first publication. Release
+            // that last model before the optimizer starts its next step.
+            if !self.tx.borrow().is_empty() {
+                self.clear();
+            }
+            return;
+        }
         self.tx.send_modify(|vec| match index.cmp(&vec.len()) {
             std::cmp::Ordering::Less => vec[index] = value,
             std::cmp::Ordering::Equal => vec.push(value),
@@ -73,4 +81,23 @@ impl<T: Send + Sync + 'static> SlotSender<T> {
 pub fn channel<T: Send + Sync + 'static>() -> (SlotSender<T>, Slot<T>) {
     let (tx, rx) = watch::channel(Vec::new());
     (SlotSender { tx }, Slot { rx })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn only_live_consumers_retain_published_snapshots() {
+        let (sender, viewer) = channel();
+        let data = Arc::new(());
+        sender.set(0, data.clone());
+        assert!(Arc::ptr_eq(&viewer.latest().unwrap(), &data));
+        drop(viewer);
+        let next = Arc::new(());
+        sender.set(0, next.clone());
+        assert_eq!(Arc::strong_count(&next), 1);
+        assert_eq!(Arc::strong_count(&data), 1);
+    }
 }
