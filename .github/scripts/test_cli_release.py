@@ -20,6 +20,7 @@ COMMIT = "a" * 40
 OTHER_COMMIT = "b" * 40
 TAG = "ooo-v1.0.0"
 REPO = "ooolabdev/OOOBrush"
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def make_packages(directory, commit=COMMIT, bad_mode=False, bad_checksum=False):
@@ -51,6 +52,42 @@ def make_packages(directory, commit=COMMIT, bad_mode=False, bad_checksum=False):
                     member.size = len(data)
                     member.mode = 0o644 if bad_mode or not name.startswith("brush") else 0o755
                     archive.addfile(member, io.BytesIO(data))
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_dist_excludes_cli_tags(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        triggers = workflow.partition("\non:\n")[2].partition("\njobs:\n")[0]
+        self.assertEqual(
+            [line for line in triggers.splitlines() if not line.lstrip().startswith("#")],
+            ["  pull_request:", "  push:", "    tags:",
+             "      - '**[0-9]+.[0-9]+.[0-9]+*'", "      - '!ooo-v*'"],
+            "release.yml on.push.tags must end with '!ooo-v*' after the dist version pattern.",
+        )
+
+    def test_cli_owns_fork_tags(self):
+        workflow = (ROOT / ".github/workflows/cli-diagnostics.yml").read_text(encoding="utf-8")
+        triggers = workflow.partition("\non:\n")[2].partition("\n  workflow_dispatch:\n")[0]
+        self.assertEqual(
+            triggers.splitlines(),
+            ["  pull_request:", "  push:", "    branches: [main]", "    tags: ['ooo-v*']"],
+            "cli-diagnostics.yml must own ooo-v* releases via on.push.tags.",
+        )
+
+    def test_reviewed_dist_files(self):
+        # allow-dirty = ["ci"] lets us keep the exclusion. Pin both reviewed files
+        # in full, using read_text's universal newlines for Windows checkouts.
+        for name, expected in [
+            (".github/workflows/release.yml", "4d8420e3f0a711967be61b3decc36214f6b15297b3669a1982d7651a9d8e9df3"),
+            ("dist-workspace.toml", "917a977a60f9d765d84a4ef40e4bb2a6cbf262731acc82be9c0ad5f2ce5a85d6"),
+        ]:
+            with self.subTest(path=name):
+                text = (ROOT / name).read_text(encoding="utf-8")
+                self.assertEqual(
+                    hashlib.sha256(text.encode("utf-8")).hexdigest(), expected,
+                    f"{name} changed. Review the generated workflow against the dist config "
+                    "and preserve the ooo-v* exclusion before updating the hashes.",
+                )
 
 
 class ResolveTests(unittest.TestCase):
